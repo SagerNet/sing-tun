@@ -15,11 +15,9 @@ import (
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/canceler"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/sing/common/memory"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
@@ -105,15 +103,15 @@ type UDPNat struct {
 	timeout             time.Duration
 	mapping             NATMapping
 	filtering           NATFiltering
-	cache               *freelru.Cache[udpNatSessionKey, *udpNatConn]
-	filterCache         *freelru.Cache[udpNatFilterKey, *udpNatConn]
+	cache               *freelru.Cache[udpNatSessionKey, *UDPNatConn]
+	filterCache         *freelru.Cache[udpNatFilterKey, *UDPNatConn]
 	nextFilterSessionID atomic.Uint64
 	interfaceFinder     control.InterfaceFinder
 	excludeInterface    []string
 	interfaceElement    *list.Element[control.InterfaceUpdateCallback]
 	egress              atomic.Pointer[udpNatEgressTable]
 	classAccess         sync.Mutex
-	classConns          map[uint32]map[*udpNatConn]struct{}
+	classConns          map[uint32]map[*UDPNatConn]struct{}
 	cleanup             *udpNatCleanupQueue
 	state               atomic.Uint32
 	lifecycleAccess     sync.Mutex
@@ -146,18 +144,16 @@ func NewUDPNat(options UDPNatOptions) *UDPNat {
 	if maxSize == 0 {
 		if runtime.GOOS == "ios" {
 			maxSize = 4096
-		} else if totalMemory := memory.Total(); totalMemory == 0 {
-			maxSize = 16384
 		} else {
-			maxSize = uint32(min(max(totalMemory/16384, 4096), 16384))
+			maxSize = 16384
 		}
 	}
 	hasher := maphash.NewHasher[udpNatSessionKey]()
-	cache := common.Must1(freelru.New[udpNatSessionKey, *udpNatConn](maxSize, hasher.Hash32, options.Shared))
-	var filterCache *freelru.Cache[udpNatFilterKey, *udpNatConn]
+	cache := common.Must1(freelru.New[udpNatSessionKey, *UDPNatConn](maxSize, hasher.Hash32, options.Shared))
+	var filterCache *freelru.Cache[udpNatFilterKey, *UDPNatConn]
 	if NATMapping(options.Filtering) > options.Mapping {
 		filterHasher := maphash.NewHasher[udpNatFilterKey]()
-		filterCache = common.Must1(freelru.New[udpNatFilterKey, *udpNatConn](maxSize, filterHasher.Hash32, options.Shared))
+		filterCache = common.Must1(freelru.New[udpNatFilterKey, *UDPNatConn](maxSize, filterHasher.Hash32, options.Shared))
 	}
 	service := &UDPNat{
 		handler:          options.Handler,
@@ -169,7 +165,7 @@ func NewUDPNat(options UDPNatOptions) *UDPNat {
 		filterCache:      filterCache,
 		interfaceFinder:  options.InterfaceFinder,
 		excludeInterface: options.ExcludeInterface,
-		classConns:       make(map[uint32]map[*udpNatConn]struct{}),
+		classConns:       make(map[uint32]map[*UDPNatConn]struct{}),
 		cleanupDone:      make(chan struct{}),
 		logger:           natLogger,
 		memoryPressure:   options.MemoryPressure,
@@ -178,7 +174,7 @@ func NewUDPNat(options UDPNatOptions) *UDPNat {
 	}
 	service.cleanup = newUDPNatCleanupQueue(service)
 	cache.SetLifetime(options.Timeout)
-	cache.SetHealthCheck(func(_ udpNatSessionKey, conn *udpNatConn) bool {
+	cache.SetHealthCheck(func(_ udpNatSessionKey, conn *UDPNatConn) bool {
 		select {
 		case <-conn.doneChan:
 			return false
@@ -186,11 +182,11 @@ func NewUDPNat(options UDPNatOptions) *UDPNat {
 			return true
 		}
 	})
-	cache.SetOnEvict(func(_ udpNatSessionKey, conn *udpNatConn) {
+	cache.SetOnEvict(func(_ udpNatSessionKey, conn *UDPNatConn) {
 		conn.closeFromCache()
 	})
 	if filterCache != nil {
-		filterCache.SetOnEvict(func(key udpNatFilterKey, conn *udpNatConn) {
+		filterCache.SetOnEvict(func(key udpNatFilterKey, conn *UDPNatConn) {
 			conn.removeFilterPeer(key.peer)
 		})
 	}
@@ -245,7 +241,7 @@ func (s *UDPNat) updateInterfaces(interfaces []control.Interface) {
 		}
 	}
 	s.egress.Store(newUDPNatEgressTable(entries))
-	var closeConns []*udpNatConn
+	var closeConns []*UDPNatConn
 	s.classAccess.Lock()
 	for interfaceIndex, conns := range s.classConns {
 		if !slices.ContainsFunc(entries, func(entry udpNatEgressEntry) bool {
@@ -328,18 +324,18 @@ func (t *udpNatEgressTable) lookup(address netip.Addr) uint32 {
 	return 0
 }
 
-func (s *UDPNat) registerClass(conn *udpNatConn) {
+func (s *UDPNat) registerClass(conn *UDPNatConn) {
 	s.classAccess.Lock()
 	conns := s.classConns[conn.interfaceIndex]
 	if conns == nil {
-		conns = make(map[*udpNatConn]struct{})
+		conns = make(map[*UDPNatConn]struct{})
 		s.classConns[conn.interfaceIndex] = conns
 	}
 	conns[conn] = struct{}{}
 	s.classAccess.Unlock()
 }
 
-func (s *UDPNat) unregisterClass(conn *udpNatConn) {
+func (s *UDPNat) unregisterClass(conn *UDPNatConn) {
 	s.classAccess.Lock()
 	conns := s.classConns[conn.interfaceIndex]
 	if conns != nil {
@@ -352,7 +348,7 @@ func (s *UDPNat) unregisterClass(conn *udpNatConn) {
 }
 
 func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
-	conn, ok := s.getOrCreateConn(source, destination, userData)
+	conn, ok := s.getOrCreate(s.sessionKey(source, destination), source, destination, userData)
 	if !ok {
 		return
 	}
@@ -369,10 +365,7 @@ func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinatio
 	conn.enqueue(buffer, destination)
 }
 
-func (s *UDPNat) getOrCreateConn(source M.Socksaddr, destination M.Socksaddr, userData any) (*udpNatConn, bool) {
-	if s.state.Load() != udpNatStateStarted {
-		return nil, false
-	}
+func (s *UDPNat) sessionKey(source M.Socksaddr, destination M.Socksaddr) udpNatSessionKey {
 	key := udpNatSessionKey{
 		sourceAddr: source.Addr.Unmap(),
 		sourcePort: source.Port,
@@ -386,16 +379,23 @@ func (s *UDPNat) getOrCreateConn(source M.Socksaddr, destination M.Socksaddr, us
 		key.destinationAddr = destination.Addr.Unmap()
 		key.destinationPort = destination.Port
 	}
+	return key
+}
+
+func (s *UDPNat) getOrCreate(key udpNatSessionKey, source M.Socksaddr, destination M.Socksaddr, userData any) (*UDPNatConn, bool) {
+	if s.state.Load() != udpNatStateStarted {
+		return nil, false
+	}
 	var (
 		newContext context.Context
 		newOnClose N.CloseHandlerFunc
 	)
-	conn, loaded, ok := s.cache.GetAndRefreshOrAdd(key, func() (*udpNatConn, bool) {
+	conn, loaded, ok := s.cache.GetAndRefreshOrAdd(key, func() (*UDPNatConn, bool) {
 		ok, ctx, writer, onClose := s.prepare(source, destination, userData)
 		if !ok {
 			return nil, false
 		}
-		newConn := &udpNatConn{
+		newConn := &UDPNatConn{
 			service:      s,
 			key:          key,
 			writer:       writer,
@@ -475,7 +475,7 @@ func (p udpNatPacket) memoryCost() int {
 	return p.buffer.RawCap() + int(unsafe.Sizeof(p)) + int(unsafe.Sizeof(*p.buffer))
 }
 
-func (c *udpNatConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
+func (c *UDPNatConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
 	packet := udpNatPacket{buffer: buffer, destination: destination}
 	c.access.Lock()
 	if c.isClosed() {
@@ -500,7 +500,7 @@ func (c *udpNatConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
 	}
 }
 
-func (c *udpNatConn) dequeueLocked() (udpNatPacket, bool) {
+func (c *UDPNatConn) dequeueLocked() (udpNatPacket, bool) {
 	if c.queueHead == len(c.queue) {
 		return udpNatPacket{}, false
 	}
@@ -522,13 +522,13 @@ func (c *udpNatConn) dequeueLocked() (udpNatPacket, bool) {
 	return packet, true
 }
 
-func (c *udpNatConn) tryDequeue() (udpNatPacket, bool) {
+func (c *UDPNatConn) tryDequeue() (udpNatPacket, bool) {
 	c.access.Lock()
 	defer c.access.Unlock()
 	return c.dequeueLocked()
 }
 
-func (c *udpNatConn) waitPacket() (udpNatPacket, error) {
+func (c *UDPNatConn) waitPacket() (udpNatPacket, error) {
 	for {
 		select {
 		case <-c.readDeadline.Wait():
@@ -555,7 +555,7 @@ func (s *UDPNat) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr, de
 		return
 	}
 	for index, buffer := range buffers {
-		conn, ok := s.getOrCreateConn(sources[index], destination, userData)
+		conn, ok := s.getOrCreate(s.sessionKey(sources[index], destination), sources[index], destination, userData)
 		if !ok {
 			buffer.Release()
 			continue
@@ -584,14 +584,13 @@ func (s *UDPNat) PurgeExpired() {
 }
 
 var (
-	_ N.PacketConn                 = (*udpNatConn)(nil)
-	_ canceler.PacketConn          = (*udpNatConn)(nil)
-	_ N.PacketBatchReadWaitCreator = (*udpNatConn)(nil)
-	_ N.PacketBatchWriteCreator    = (*udpNatConn)(nil)
-	_ N.PacketBatchWriter          = (*udpNatPacketBatchWriter)(nil)
+	_ N.PacketConn                 = (*UDPNatConn)(nil)
+	_ canceler.PacketConn          = (*UDPNatConn)(nil)
+	_ N.PacketBatchReadWaitCreator = (*UDPNatConn)(nil)
+	_ N.PacketBatchWriteCreator    = (*UDPNatConn)(nil)
 )
 
-type udpNatConn struct {
+type UDPNatConn struct {
 	service         *UDPNat
 	key             udpNatSessionKey
 	interfaceIndex  uint32
@@ -620,7 +619,7 @@ type udpNatReadBatch struct {
 	destinations []M.Socksaddr
 }
 
-func (c *udpNatConn) loadReadWaitOptions() N.ReadWaitOptions {
+func (c *UDPNatConn) loadReadWaitOptions() N.ReadWaitOptions {
 	options := c.readWaitOptions.Load()
 	if options == nil {
 		return N.ReadWaitOptions{}
@@ -628,7 +627,7 @@ func (c *udpNatConn) loadReadWaitOptions() N.ReadWaitOptions {
 	return *options
 }
 
-func (c *udpNatConn) addFilterPeer(destination M.Socksaddr) {
+func (c *UDPNatConn) addFilterPeer(destination M.Socksaddr) {
 	if c.filterSessionID == 0 || !destination.IsIP() {
 		return
 	}
@@ -664,13 +663,13 @@ func (c *udpNatConn) addFilterPeer(destination M.Socksaddr) {
 	}
 }
 
-func (c *udpNatConn) removeFilterPeer(peer netip.AddrPort) {
+func (c *UDPNatConn) removeFilterPeer(peer netip.AddrPort) {
 	c.filterAccess.Lock()
 	delete(c.filterPeers, peer)
 	c.filterAccess.Unlock()
 }
 
-func (c *udpNatConn) clearFilterPeers() {
+func (c *UDPNatConn) clearFilterPeers() {
 	if c.filterSessionID == 0 {
 		return
 	}
@@ -686,7 +685,7 @@ func (c *udpNatConn) clearFilterPeers() {
 	}
 }
 
-func (c *udpNatConn) allowPeer(destination M.Socksaddr) bool {
+func (c *UDPNatConn) allowPeer(destination M.Socksaddr) bool {
 	if c.service.filtering == NATFilteringEndpointIndependent || !destination.IsIP() {
 		return true
 	}
@@ -704,66 +703,51 @@ func (c *udpNatConn) allowPeer(destination M.Socksaddr) bool {
 	return loaded && filterConn == c
 }
 
-func (c *udpNatConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
+func (c *UDPNatConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
 	packet, err := c.waitPacket()
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	_, err = buffer.ReadOnceFrom(packet.buffer)
+	if buffer.IsFull() {
+		err = io.ErrShortBuffer
+	} else {
+		_, err = buffer.Write(packet.buffer.Bytes())
+	}
 	packet.buffer.Release()
 	return packet.destination, err
 }
 
-func (c *udpNatConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+func (c *UDPNatConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	if !c.allowPeer(destination) {
 		buffer.Release()
 		return nil
 	}
-	err := c.writer.WritePacket(buffer, destination)
-	if err == nil {
-		c.service.cache.GetAndRefresh(c.key)
-	}
-	return err
+	return c.writer.WritePacket(buffer, destination)
 }
 
-func (c *udpNatConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+func (c *UDPNatConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
 	if c.service.filtering != NATFilteringEndpointIndependent {
 		return nil, false
 	}
-	writer, created := bufio.CreatePacketBatchWriter(c.writer)
-	if !created {
-		return nil, false
+	if creator, isCreator := c.writer.(N.PacketBatchWriteCreator); isCreator {
+		return creator.CreatePacketBatchWriter()
 	}
-	return &udpNatPacketBatchWriter{conn: c, writer: writer}, true
-}
-
-type udpNatPacketBatchWriter struct {
-	conn   *udpNatConn
-	writer N.PacketBatchWriter
-}
-
-func (w *udpNatPacketBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
-	err := w.writer.WritePacketBatch(buffers, destinations)
-	if err == nil {
-		w.conn.service.cache.GetAndRefresh(w.conn.key)
+	if writer, isWriter := c.writer.(N.PacketBatchWriter); isWriter {
+		return writer, true
 	}
-	return err
+	return nil, false
 }
 
-func (w *udpNatPacketBatchWriter) Upstream() any {
-	return w.conn
-}
-
-func (c *udpNatConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+func (c *UDPNatConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
 	c.readWaitOptions.Store(&options)
 	return false
 }
 
-func (c *udpNatConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
+func (c *UDPNatConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
 	return c.waitReadPacket(c.loadReadWaitOptions())
 }
 
-func (c *udpNatConn) waitReadPacket(options N.ReadWaitOptions) (buffer *buf.Buffer, destination M.Socksaddr, err error) {
+func (c *UDPNatConn) waitReadPacket(options N.ReadWaitOptions) (buffer *buf.Buffer, destination M.Socksaddr, err error) {
 	packet, err := c.waitPacket()
 	if err != nil {
 		return nil, M.Socksaddr{}, err
@@ -771,11 +755,16 @@ func (c *udpNatConn) waitReadPacket(options N.ReadWaitOptions) (buffer *buf.Buff
 	return options.Copy(packet.buffer), packet.destination, nil
 }
 
-func (c *udpNatConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+func (c *UDPNatConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
 	return c, true
 }
 
-func (c *udpNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
+func (c *UDPNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
+	batch := c.readBatch
+	if batch != nil {
+		clear(batch.buffers)
+		clear(batch.destinations)
+	}
 	options := c.loadReadWaitOptions()
 	buffer, destination, err := c.waitReadPacket(options)
 	if err != nil {
@@ -785,13 +774,9 @@ func (c *udpNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.
 	if batchSize <= 0 {
 		batchSize = 1
 	}
-	batch := c.readBatch
 	if batch == nil {
 		batch = new(udpNatReadBatch)
 		c.readBatch = batch
-	} else {
-		clear(batch.buffers)
-		clear(batch.destinations)
 	}
 	buffers = batch.buffers[:0]
 	destinations = batch.destinations[:0]
@@ -814,7 +799,7 @@ func (c *udpNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.
 	return
 }
 
-func (c *udpNatConn) Timeout() time.Duration {
+func (c *UDPNatConn) Timeout() time.Duration {
 	rawConn, lifetime, loaded := c.service.cache.PeekWithLifetime(c.key)
 	if !loaded || rawConn != c {
 		return 0
@@ -825,7 +810,7 @@ func (c *udpNatConn) Timeout() time.Duration {
 	return time.Until(lifetime)
 }
 
-func (c *udpNatConn) SetTimeout(timeout time.Duration) bool {
+func (c *UDPNatConn) SetTimeout(timeout time.Duration) bool {
 	updated := c.service.cache.UpdateLifetime(c.key, c, timeout)
 	if !updated {
 		return false
@@ -838,7 +823,7 @@ func (c *udpNatConn) SetTimeout(timeout time.Duration) bool {
 	return true
 }
 
-func (c *udpNatConn) Close() error {
+func (c *UDPNatConn) Close() error {
 	c.close()
 	if c.service.state.Load() == udpNatStateStarted {
 		c.service.cleanup.addOrUpdate(c.cleanupEntry, time.Now())
@@ -846,7 +831,7 @@ func (c *udpNatConn) Close() error {
 	return nil
 }
 
-func (c *udpNatConn) close() {
+func (c *UDPNatConn) close() {
 	c.closeOnce.Do(func() {
 		c.access.Lock()
 		close(c.doneChan)
@@ -863,15 +848,16 @@ func (c *udpNatConn) close() {
 		if c.interfaceIndex != 0 {
 			c.service.unregisterClass(c)
 		}
+		common.Close(c.writer)
 	})
 }
 
-func (c *udpNatConn) closeFromCache() {
+func (c *UDPNatConn) closeFromCache() {
 	c.close()
 	c.service.cleanup.remove(c.cleanupEntry)
 }
 
-func (c *udpNatConn) isClosed() bool {
+func (c *UDPNatConn) isClosed() bool {
 	select {
 	case <-c.doneChan:
 		return true
@@ -880,27 +866,27 @@ func (c *udpNatConn) isClosed() bool {
 	}
 }
 
-func (c *udpNatConn) LocalAddr() net.Addr {
+func (c *UDPNatConn) LocalAddr() net.Addr {
 	return c.localAddr
 }
 
-func (c *udpNatConn) RemoteAddr() net.Addr {
+func (c *UDPNatConn) RemoteAddr() net.Addr {
 	return M.Socksaddr{}
 }
 
-func (c *udpNatConn) SetDeadline(t time.Time) error {
+func (c *UDPNatConn) SetDeadline(t time.Time) error {
 	return os.ErrInvalid
 }
 
-func (c *udpNatConn) SetReadDeadline(t time.Time) error {
+func (c *UDPNatConn) SetReadDeadline(t time.Time) error {
 	c.readDeadline.Set(t)
 	return nil
 }
 
-func (c *udpNatConn) SetWriteDeadline(t time.Time) error {
+func (c *UDPNatConn) SetWriteDeadline(t time.Time) error {
 	return os.ErrInvalid
 }
 
-func (c *udpNatConn) Upstream() any {
+func (c *UDPNatConn) Upstream() any {
 	return c.writer
 }
