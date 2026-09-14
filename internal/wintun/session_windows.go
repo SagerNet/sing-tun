@@ -101,11 +101,11 @@ func (session Session) ReadWaitEvent() (handle windows.Handle) {
 	return
 }
 
-func (session Session) ReceivePacket() (packet []byte, err error) {
+func (session Session) ReceivePacket() (packet []byte, errno syscall.Errno) {
 	var packetSize uint32
 	r0, _, e1 := syscall.SyscallN(procWintunReceivePacket.Addr(), session.handle, uintptr(unsafe.Pointer(&packetSize)))
 	if r0 == 0 {
-		err = e1
+		errno = e1
 		return
 	}
 	packet = unsafe.Slice((*byte)(unsafe.Pointer(r0)), packetSize)
@@ -116,18 +116,18 @@ func (session Session) ReleaseReceivePacket(packet []byte) {
 	syscall.SyscallN(procWintunReleaseReceivePacket.Addr(), session.handle, uintptr(unsafe.Pointer(&packet[0])))
 }
 
-func (session Session) AllocateSendPacket(packetSize int) (packet []byte, err error) {
+func (session Session) AllocateSendPacket(packetSize int) (packet []byte, errno syscall.Errno) {
 	ring := session.sendRing
 	ring.access.Lock()
 	defer ring.access.Unlock()
 	size := uint32(packetHeaderSize+packetSize+ringAlignment-1) &^ (ringAlignment - 1)
 	if !ring.hasSpace(size) {
-		err = windows.ERROR_BUFFER_OVERFLOW
+		errno = windows.ERROR_BUFFER_OVERFLOW
 		return
 	}
 	r0, _, e1 := syscall.SyscallN(procWintunAllocateSendPacket.Addr(), session.handle, uintptr(packetSize))
 	if r0 == 0 {
-		err = e1
+		errno = e1
 		return
 	}
 	if ring.header == nil {
