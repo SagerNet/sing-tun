@@ -160,8 +160,14 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 	conn.effectiveMSS.Store(uint32(effectiveMSS))
 	e.initializeSession(conn, now, tcpHdr.WindowSize())
 	conn.buildHandshake(localMSS, synOptions.WS >= 0, synOptions.SACKPermitted, header.TCPFlagSyn|header.TCPFlagAck, clientISN+1)
+	if !e.stack.directory.insert(key, conn) {
+		if listener != nil {
+			listener.abandon()
+		}
+		e.answerNoFlow(parsed)
+		return
+	}
 	conn.keyed = true
-	e.stack.directory.insert(key, conn)
 	if listener != nil {
 		conn.listener = listener
 		conn.socket = true

@@ -69,7 +69,22 @@ func (s *Go) selectEngine(destination netip.AddrPort) (*goEngine, error) {
 	return s.engines[maphash.Comparable(s.engines[0].sequenceSeed, destination)%uint64(len(s.engines))], nil
 }
 
-func goAllocatePort(available func(port uint16) bool) (uint16, bool) {
+func (d *goFlowDirectory) allocatePortLocked(protocol uint8, available func(port uint16) bool) (uint16, bool) {
+	if provider, ok := d.ports.(PortWithSelectorRange); ok {
+		counter := rand.Uint32()
+		var port uint16
+		for {
+			if allocateSelector(provider.PortSelectorRanges(protocol), &counter, func(candidate uint16) bool {
+				port = candidate
+				return available(candidate)
+			}) {
+				return port, true
+			}
+			if !provider.ExpandSelectorRanges(protocol) {
+				return 0, false
+			}
+		}
+	}
 	offset := rand.IntN(goEphemeralPortSpan)
 	for attempt := range goEphemeralAttempts {
 		port := uint16(goEphemeralPortBase + (offset+attempt)%goEphemeralPortSpan)
@@ -88,23 +103,28 @@ func (e *goEngine) handleDial(conn *GoConn) {
 		e.detachConn(conn, E.Cause(syscall.ENOBUFS, "go: flow table full"), goDeathImmediate)
 		return
 	}
+	directory := &e.stack.directory
 	key := flowKey{protocol: uint8(header.TCPProtocolNumber), source: conn.peer.AddrPort()}
-	port, allocated := goAllocatePort(func(port uint16) bool {
+	directory.access.Lock()
+	port, allocated := directory.allocatePortLocked(key.protocol, func(port uint16) bool {
 		key.destination = netip.AddrPortFrom(conn.local.Addr, port)
-		return e.flows[key] == nil && (len(e.stack.engines) == 1 || e.stack.directory.lookup(key) == nil) && e.lookupListener(key.destination) == nil
+		return directory.flows[key] == nil && directory.listeners[key.destination] == nil && directory.acquirePortLocked(key.protocol, key.destination)
 	})
+	if allocated {
+		conn.key = key
+		conn.keyed = true
+		directory.insertLocked(key, conn)
+	}
+	directory.access.Unlock()
 	if !allocated {
 		e.detachConn(conn, E.Cause(syscall.EADDRINUSE, "go: ephemeral ports exhausted"), goDeathImmediate)
 		return
 	}
 	now := e.coarseTime.Load()
-	conn.key = key
 	conn.local.Port = port
 	conn.sendISN = e.initialSequence(key, now)
 	conn.lastActivity = now
 	conn.buildHandshake(e.localMSS(conn.ipVersion), true, true, header.TCPFlagSyn, 0)
-	conn.keyed = true
-	e.stack.directory.insert(key, conn)
 	err := goIgnoreDropped(conn.engine.platformIO.writePacket(conn.handshakeImage[:conn.handshakeLength], ForwardFrameMeta{}))
 	if err != nil {
 		e.detachConn(conn, E.Cause(err, "go: send SYN"), goDeathImmediate)

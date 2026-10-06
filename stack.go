@@ -42,6 +42,7 @@ type StackOptions struct {
 	InterfaceFinder        control.InterfaceFinder
 	MemoryPressure         func() MemoryPressure
 	TCPCongestionControl   string
+	PortReservation        PortWithSelectorReservation
 }
 
 func NewStack(

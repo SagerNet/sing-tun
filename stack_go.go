@@ -24,7 +24,6 @@ type Go struct {
 	broadcastAddr          netip.Addr
 	inet4LoopbackAddress   []netip.Addr
 	inet6LoopbackAddress   []netip.Addr
-	udpTimeout             time.Duration
 	icmpTimeout            time.Duration
 	udpNATOptions          UDPNatOptions
 	memoryPressure         func() MemoryPressure
@@ -56,7 +55,6 @@ func NewGo(options StackOptions) (*Go, error) {
 		broadcastAddr:        BroadcastAddr(options.TunOptions.Inet4Address),
 		inet4LoopbackAddress: options.TunOptions.Inet4LoopbackAddress,
 		inet6LoopbackAddress: options.TunOptions.Inet6LoopbackAddress,
-		udpTimeout:           options.UDPTimeout,
 		icmpTimeout:          options.ICMPTimeout,
 		udpNATOptions: UDPNatOptions{
 			Timeout:         options.UDPTimeout,
@@ -70,6 +68,9 @@ func NewGo(options StackOptions) (*Go, error) {
 			flows:      make(map[flowKey]*GoConn),
 			udpSockets: make(map[netip.AddrPort]*GoUDPConn),
 			listeners:  make(map[netip.AddrPort]*GoListener),
+			tcpLocals:  make(map[netip.AddrPort]uint32),
+			reserved:   make(map[goPortKey]struct{}),
+			ports:      options.PortReservation,
 		},
 	}
 	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
@@ -135,7 +136,7 @@ func (s *Go) Start() error {
 			}
 			udpNats[index] = udpNat
 		}
-		s.dispatcher = NewForwardDispatcher(s.handler, &goWriteback{platformIO: queues[0]}, s.logger, s.udpTimeout, s.icmpTimeout)
+		s.dispatcher = NewForwardDispatcher(s.handler, &goWriteback{platformIO: queues[0]}, s.logger, s.udpNATOptions, s.icmpTimeout)
 	}
 	s.udpNats = udpNats
 	if natCount > 1 {
@@ -184,21 +185,43 @@ func (s *Go) HasEndpoint(protocol uint8, local, remote netip.AddrPort) bool {
 	}
 }
 
+type goPortKey struct {
+	protocol uint8
+	local    netip.AddrPort
+}
+
 type goFlowDirectory struct {
 	access     sync.RWMutex
 	flows      map[flowKey]*GoConn
 	udpFlows   map[udpNatSessionKey]*GoPacketConn
 	udpSockets map[netip.AddrPort]*GoUDPConn
 	listeners  map[netip.AddrPort]*GoListener
+	tcpLocals  map[netip.AddrPort]uint32
+	reserved   map[goPortKey]struct{}
+	ports      PortWithSelectorReservation
 }
 
-func (d *goFlowDirectory) insertListener(listener *GoListener) {
-	d.access.Lock()
+func (d *goFlowDirectory) acquirePortLocked(protocol uint8, local netip.AddrPort) bool {
+	if _, reserved := d.reserved[goPortKey{protocol: protocol, local: local}]; reserved {
+		return false
+	}
+	if d.ports == nil || protocol == uint8(header.TCPProtocolNumber) && (d.tcpLocals[local] > 0 || d.listeners[local] != nil) {
+		return true
+	}
+	return d.ports.ReserveSelector(protocol, local)
+}
+
+func (d *goFlowDirectory) releaseTCPPortLocked(local netip.AddrPort) {
+	if d.ports != nil && d.tcpLocals[local] == 0 && d.listeners[local] == nil {
+		d.ports.ReleaseSelector(uint8(header.TCPProtocolNumber), local)
+	}
+}
+
+func (d *goFlowDirectory) insertListenerLocked(listener *GoListener) {
 	if len(listener.engine.stack.engines) > 1 {
 		listener.engine.tcpListeners[listener.local] = listener
 	}
 	d.listeners[listener.local] = listener
-	d.access.Unlock()
 }
 
 func (d *goFlowDirectory) removeListener(listener *GoListener) {
@@ -208,6 +231,7 @@ func (d *goFlowDirectory) removeListener(listener *GoListener) {
 	}
 	if d.listeners[listener.local] == listener {
 		delete(d.listeners, listener.local)
+		d.releaseTCPPortLocked(listener.local)
 	}
 	d.access.Unlock()
 }
@@ -219,13 +243,11 @@ func (d *goFlowDirectory) lookupListener(local netip.AddrPort) *GoListener {
 	return listener
 }
 
-func (d *goFlowDirectory) insertUDPSocket(socket *GoUDPConn) {
-	d.access.Lock()
+func (d *goFlowDirectory) insertUDPSocketLocked(socket *GoUDPConn) {
 	if len(socket.engine.stack.engines) > 1 {
 		socket.engine.udpSockets[socket.local] = socket
 	}
 	d.udpSockets[socket.local] = socket
-	d.access.Unlock()
 }
 
 func (d *goFlowDirectory) removeUDPSocket(socket *GoUDPConn) {
@@ -235,6 +257,9 @@ func (d *goFlowDirectory) removeUDPSocket(socket *GoUDPConn) {
 	}
 	if d.udpSockets[socket.local] == socket {
 		delete(d.udpSockets, socket.local)
+		if d.ports != nil {
+			d.ports.ReleaseSelector(uint8(header.UDPProtocolNumber), socket.local)
+		}
 	}
 	d.access.Unlock()
 }
@@ -246,13 +271,25 @@ func (d *goFlowDirectory) lookupUDPSocket(local netip.AddrPort) *GoUDPConn {
 	return socket
 }
 
-func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) {
+func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) bool {
 	d.access.Lock()
+	defer d.access.Unlock()
+	if !d.acquirePortLocked(key.protocol, key.destination) {
+		return false
+	}
+	d.insertLocked(key, conn)
+	return true
+}
+
+func (d *goFlowDirectory) insertLocked(key flowKey, conn *GoConn) {
 	if len(conn.engine.stack.engines) > 1 {
 		conn.engine.flows[key] = conn
 	}
+	_, exists := d.flows[key]
+	if !exists {
+		d.tcpLocals[key.destination]++
+	}
 	d.flows[key] = conn
-	d.access.Unlock()
 }
 
 func (d *goFlowDirectory) remove(key flowKey, conn *GoConn) {
@@ -262,6 +299,12 @@ func (d *goFlowDirectory) remove(key flowKey, conn *GoConn) {
 	}
 	if d.flows[key] == conn {
 		delete(d.flows, key)
+		if d.tcpLocals[key.destination] > 1 {
+			d.tcpLocals[key.destination]--
+		} else {
+			delete(d.tcpLocals, key.destination)
+			d.releaseTCPPortLocked(key.destination)
+		}
 	}
 	d.access.Unlock()
 }
@@ -271,6 +314,41 @@ func (d *goFlowDirectory) lookup(key flowKey) *GoConn {
 	conn := d.flows[key]
 	d.access.RUnlock()
 	return conn
+}
+
+func (s *Go) ReserveSelector(protocol uint8, address netip.AddrPort) bool {
+	directory := &s.directory
+	directory.access.Lock()
+	defer directory.access.Unlock()
+	switch protocol {
+	case uint8(header.UDPProtocolNumber):
+		if directory.udpSockets[address] != nil {
+			return false
+		}
+	case uint8(header.TCPProtocolNumber):
+		if directory.listeners[address] != nil || directory.tcpLocals[address] > 0 {
+			return false
+		}
+	default:
+		return true
+	}
+	if !directory.acquirePortLocked(protocol, address) {
+		return false
+	}
+	directory.reserved[goPortKey{protocol: protocol, local: address}] = struct{}{}
+	return true
+}
+
+func (s *Go) ReleaseSelector(protocol uint8, address netip.AddrPort) {
+	s.directory.access.Lock()
+	key := goPortKey{protocol: protocol, local: address}
+	if _, reserved := s.directory.reserved[key]; reserved {
+		delete(s.directory.reserved, key)
+		if s.directory.ports != nil {
+			s.directory.ports.ReleaseSelector(protocol, address)
+		}
+	}
+	s.directory.access.Unlock()
 }
 
 func (s *Go) ResetNetwork() {
