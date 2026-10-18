@@ -48,7 +48,7 @@ func (m *Mixed) Start() error {
 	if err != nil {
 		return err
 	}
-	udpForwarder := NewUDPForwarder(m.ctx, ipStack, m.handler, m.udpNATOptions)
+	udpForwarder := NewUDPForwarder(m.ctx, ipStack, m.handler, m.dispatcher, m.udpNATOptions)
 	err = udpForwarder.Start()
 	if err != nil {
 		return err
@@ -57,6 +57,7 @@ func (m *Mixed) Start() error {
 	m.udpForwarder = udpForwarder
 	m.stack = ipStack
 	m.endpoint = endpoint
+	m.dispatchStage = m.dispatcher.NewStage(nil, func() { m.resumeJudged(m.processPacket) })
 	go m.tunLoop()
 	go m.packetLoop()
 	return nil
@@ -121,6 +122,7 @@ func (m *Mixed) tunLoop() {
 		}
 		rawPacket := packetBuffer[:n]
 		packet := packetBuffer[PacketOffset:n]
+		m.processAccess.Lock()
 		if m.processPacket(packet) {
 			_, err = m.tun.Write(rawPacket)
 			if err != nil {
@@ -128,6 +130,7 @@ func (m *Mixed) tunLoop() {
 			}
 		}
 		m.dispatchStage.Flush()
+		m.processAccess.Unlock()
 		m.yieldUDPDelivery()
 	}
 }
@@ -142,6 +145,7 @@ func (m *Mixed) wintunLoop(winTun WinTun) {
 			release()
 			continue
 		}
+		m.processAccess.Lock()
 		if m.processPacket(packet) {
 			_, err = winTun.Write(packet)
 			if err != nil {
@@ -149,6 +153,7 @@ func (m *Mixed) wintunLoop(winTun WinTun) {
 			}
 		}
 		m.dispatchStage.Flush()
+		m.processAccess.Unlock()
 		m.yieldUDPDelivery()
 		release()
 	}
@@ -179,6 +184,7 @@ func (m *Mixed) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 		if n == 0 {
 			continue
 		}
+		m.processAccess.Lock()
 		for i := 0; i < n; i++ {
 			packetSize := packetSizes[i]
 			if packetSize < header.IPv4MinimumSize {
@@ -198,6 +204,7 @@ func (m *Mixed) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 			writeBuffers = writeBuffers[:0]
 		}
 		m.dispatchStage.Flush()
+		m.processAccess.Unlock()
 		m.yieldUDPDelivery()
 	}
 }
@@ -225,6 +232,7 @@ func (m *Mixed) batchLoopDarwin(darwinTUN DarwinTUN) {
 		}
 		writeBuffers = writeBuffers[:0]
 		releaseBuffers = releaseBuffers[:0]
+		m.processAccess.Lock()
 		for _, buffer := range buffers {
 			packetSize := buffer.Len()
 			if packetSize < header.IPv4MinimumSize {
@@ -245,6 +253,7 @@ func (m *Mixed) batchLoopDarwin(darwinTUN DarwinTUN) {
 			buf.ReleaseMulti(writeBuffers)
 		}
 		m.dispatchStage.Flush()
+		m.processAccess.Unlock()
 		m.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
 	}
@@ -294,7 +303,7 @@ func (m *Mixed) processIPv4(ipHdr header.IPv4) (writeBack bool, err error) {
 		})
 		m.endpoint.InjectInbound(gHdr.IPv4ProtocolNumber, pkt)
 		pkt.DecRef()
-		m.udpDelivered = true
+		m.udpDelivered.Store(true)
 		return
 	case header.ICMPv4ProtocolNumber:
 		writeBack, err = m.processIPv4ICMP(ipHdr, ipHdr.Payload())
@@ -326,7 +335,7 @@ func (m *Mixed) processIPv6(ipHdr header.IPv6) (writeBack bool, err error) {
 		})
 		m.endpoint.InjectInbound(tcpip.NetworkProtocolNumber(header.IPv6ProtocolNumber), pkt)
 		pkt.DecRef()
-		m.udpDelivered = true
+		m.udpDelivered.Store(true)
 	case header.ICMPv6ProtocolNumber:
 		writeBack, err = m.processIPv6ICMP(ipHdr, ipHdr.Payload())
 	}
