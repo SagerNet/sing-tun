@@ -293,6 +293,27 @@ func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, u
 	return true, s.ctx, writer, writer.handleSessionClose
 }
 
+func (s *Go) OpenUDPSession(source netip.AddrPort) error {
+	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+	if !source.IsValid() {
+		return errGoInvalidAddress
+	}
+	engine, err := s.selectEngine(source)
+	if err != nil {
+		return err
+	}
+	if engine.udpNat == nil {
+		return os.ErrInvalid
+	}
+	sourceAddr := M.SocksaddrFromNetIP(source)
+	key := engine.udpNat.sessionKey(sourceAddr, M.Socksaddr{})
+	userData := &goUDPUserData{engine: engine, key: key, ipVersion: goIPVersion(source.Addr())}
+	engine.udpNat.getOrCreate(key, sourceAddr, M.Socksaddr{}, userData, func(conn *UDPNatConn) {
+		engine.attachUDPSession(conn, userData.created, &FlowVerdict{})
+	})
+	return nil
+}
+
 type goPacketCloseError struct {
 	err error
 }
