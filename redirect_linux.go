@@ -56,7 +56,6 @@ type autoRedirect struct {
 	redirectRoutesActive    bool
 	dockerFirewallMonitor   *nftables.Monitor
 	dockerFirewallDone      chan struct{}
-	forwardingRestore       []sysctlState
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
@@ -248,7 +247,6 @@ func (r *autoRedirect) Close() error {
 	}
 	if r.useNFTables {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
-			r.restoreForwarding()
 			r.cleanupNFTables()
 			r.cleanupRedirectRoutes()
 			return nil
@@ -257,7 +255,6 @@ func (r *autoRedirect) Close() error {
 			_ = r.networkMonitor.Close()
 		}
 	} else {
-		r.restoreForwarding()
 		r.cleanupIPTables()
 	}
 	return err
@@ -359,37 +356,26 @@ func (r *autoRedirect) shouldSkipOutputChain() bool {
 	return len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
 }
 
-type sysctlState struct {
-	path  string
-	value string
-}
-
 func (r *autoRedirect) enableForwarding() {
 	if runtime.GOOS == "android" {
 		return
 	}
-	enable := func(path string, prepare func() []sysctlState) {
+	enable := func(path string, prepare func()) {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read ", path))
 			return
 		}
-		value := strings.TrimSpace(string(content))
-		if value == "1" {
+		if strings.TrimSpace(string(content)) == "1" {
 			return
 		}
-		var prepared []sysctlState
 		if prepare != nil {
-			prepared = prepare()
+			prepare()
 		}
 		err = os.WriteFile(path, []byte("1"), 0o644)
 		if err != nil {
 			r.logger.Warn(E.Cause(err, "enable ", path))
-			restoreSysctl(prepared)
-			return
 		}
-		r.forwardingRestore = append(r.forwardingRestore, sysctlState{path: path, value: value})
-		r.forwardingRestore = append(r.forwardingRestore, prepared...)
 	}
 	if r.enableIPv4 {
 		enable("/proc/sys/net/ipv4/ip_forward", nil)
@@ -405,13 +391,12 @@ func (r *autoRedirect) enableForwarding() {
 // (addrconf_fixup_forwarding), after which ipv6_accept_ra() requires
 // accept_ra=2; raise interfaces left at the host default of 1 beforehand so
 // SLAAC default routes survive.
-func (r *autoRedirect) overruleAcceptRA() []sysctlState {
+func (r *autoRedirect) overruleAcceptRA() {
 	entries, err := os.ReadDir("/proc/sys/net/ipv6/conf")
 	if err != nil {
 		r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv6/conf"))
-		return nil
+		return
 	}
-	var restore []sysctlState
 	for _, entry := range entries {
 		if entry.Name() == "all" {
 			continue
@@ -421,27 +406,12 @@ func (r *autoRedirect) overruleAcceptRA() []sysctlState {
 		if err != nil {
 			continue
 		}
-		value := strings.TrimSpace(string(content))
-		if value != "1" {
+		if strings.TrimSpace(string(content)) != "1" {
 			continue
 		}
 		err = os.WriteFile(path, []byte("2"), 0o644)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "overrule ", path))
-			continue
 		}
-		restore = append(restore, sysctlState{path: path, value: value})
-	}
-	return restore
-}
-
-func (r *autoRedirect) restoreForwarding() {
-	restoreSysctl(r.forwardingRestore)
-	r.forwardingRestore = nil
-}
-
-func restoreSysctl(states []sysctlState) {
-	for _, state := range states {
-		_ = os.WriteFile(state.path, []byte(state.value), 0o644)
 	}
 }
