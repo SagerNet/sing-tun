@@ -360,28 +360,35 @@ func (r *autoRedirect) enableForwarding() {
 	if runtime.GOOS == "android" {
 		return
 	}
-	enable := func(path string, prepare func()) {
+	write := func(path string, value string, prepare func()) {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read ", path))
 			return
 		}
-		if strings.TrimSpace(string(content)) == "1" {
+		if strings.TrimSpace(string(content)) == value {
 			return
 		}
 		if prepare != nil {
 			prepare()
 		}
-		err = os.WriteFile(path, []byte("1"), 0o644)
+		err = os.WriteFile(path, []byte(value), 0o644)
 		if err != nil {
-			r.logger.Warn(E.Cause(err, "enable ", path))
+			r.logger.Warn(E.Cause(err, "write ", path))
 		}
 	}
 	if r.enableIPv4 {
-		enable("/proc/sys/net/ipv4/ip_forward", nil)
+		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
+		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv4/conf"))
+		}
+		for _, entry := range entries {
+			write("/proc/sys/net/ipv4/conf/"+entry.Name()+"/rp_filter", "0", nil)
+		}
 	}
 	if r.enableIPv6 {
-		enable("/proc/sys/net/ipv6/conf/all/forwarding", r.overruleAcceptRA)
+		write("/proc/sys/net/ipv6/conf/all/forwarding", "1", r.overruleAcceptRA)
 	}
 }
 
