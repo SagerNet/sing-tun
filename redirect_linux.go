@@ -188,7 +188,15 @@ func (r *autoRedirect) Start() error {
 		}
 		server := newRedirectServer(r.ctx, r.handler, r.logger, listenAddr)
 		if r.useNFTables && r.enableIPv6 && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-			server.packetHandler = r.handler
+			dnsServers, dnsErr := r.tunOptions.Inet6DNSAddress()
+			if dnsErr != nil {
+				return dnsErr
+			}
+			if len(dnsServers) > 0 {
+				server.packetHandler = r.handler
+				server.dnsServer6 = dnsServers[0]
+				server.hijackDNS = len(r.tunOptions.DNSAddress) == 0
+			}
 		}
 		err = runInNetworkNamespace(r.tunOptions.NetNs, server.Start)
 		if err != nil {
