@@ -31,6 +31,7 @@ type AutoRedirectHandler interface {
 	JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict
 	NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter)
 	N.TCPConnectionHandlerEx
+	N.UDPConnectionHandlerEx
 }
 
 type AutoRedirectOptions struct {
