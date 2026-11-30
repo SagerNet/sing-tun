@@ -9,30 +9,103 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 )
 
+type nfqueueAddressFilter struct {
+	hasInclude4 bool
+	include4    *netipx.IPSet
+	hasInclude6 bool
+	include6    *netipx.IPSet
+	exclude4    *netipx.IPSet
+	exclude6    *netipx.IPSet
+}
+
+func buildNFQueueAddressFilter(addresses routeAddresses) (*nfqueueAddressFilter, error) {
+	buildSet := func(prefixes []netip.Prefix) (*netipx.IPSet, error) {
+		if len(prefixes) == 0 {
+			return nil, nil
+		}
+		var builder netipx.IPSetBuilder
+		for _, prefix := range prefixes {
+			builder.AddPrefix(prefix)
+		}
+		return builder.IPSet()
+	}
+	include4, err := buildSet(addresses.include4)
+	if err != nil {
+		return nil, err
+	}
+	include6, err := buildSet(addresses.include6)
+	if err != nil {
+		return nil, err
+	}
+	exclude4, err := buildSet(addresses.exclude4)
+	if err != nil {
+		return nil, err
+	}
+	exclude6, err := buildSet(addresses.exclude6)
+	if err != nil {
+		return nil, err
+	}
+	return &nfqueueAddressFilter{
+		hasInclude4: len(addresses.include4) > 0,
+		include4:    include4,
+		hasInclude6: len(addresses.include6) > 0,
+		include6:    include6,
+		exclude4:    exclude4,
+		exclude6:    exclude6,
+	}, nil
+}
+
+func (f *nfqueueAddressFilter) allow(destination netip.Addr) bool {
+	destination = destination.Unmap()
+	if destination.Is4() {
+		if f.hasInclude4 && (f.include4 == nil || !f.include4.Contains(destination)) {
+			return false
+		}
+		if f.exclude4 != nil && f.exclude4.Contains(destination) {
+			return false
+		}
+		return true
+	}
+	if f.hasInclude6 && (f.include6 == nil || !f.include6.Contains(destination)) {
+		return false
+	}
+	if f.exclude6 != nil && f.exclude6.Contains(destination) {
+		return false
+	}
+	return true
+}
+
 type nfqueueHandler struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	handler        AutoRedirectHandler
-	logger         logger.Logger
-	nfq            *nfqueue.Nfqueue
-	queue          uint16
-	inputMark      uint32
-	outputMark     uint32
-	resetMark      uint32
-	tproxyMark     uint32
-	markMask       func(mark uint32) uint32
-	repeatOnAccept bool
-	closed         atomic.Bool
-	judgingAccess  sync.Mutex
-	judging        map[flowKey]*nfqueueJudgement
+	ctx             context.Context
+	cancel          context.CancelFunc
+	handler         AutoRedirectHandler
+	tunOptions      *Options
+	interfaceFinder control.InterfaceFinder
+	dnsServer4      netip.Addr
+	dnsServer6      netip.Addr
+	addressFilter   atomic.Pointer[nfqueueAddressFilter]
+	logger          logger.Logger
+	nfq             *nfqueue.Nfqueue
+	queue           uint16
+	inputMark       uint32
+	outputMark      uint32
+	resetMark       uint32
+	tproxyMark      uint32
+	markMask        func(mark uint32) uint32
+	repeatOnAccept  bool
+	closed          atomic.Bool
+	judgingAccess   sync.Mutex
+	judging         map[flowKey]*nfqueueJudgement
 }
 
 type nfqueueJudgement struct {
@@ -277,6 +350,10 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		h.setVerdict(queued, nfqueue.NfAccept, 0)
 		return 0
 	}
+	if filter := h.addressFilter.Load(); filter != nil && !filter.allow(packet.destination.Addr()) {
+		h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
+		return 0
+	}
 
 	key := flowKey{protocol: packet.protocol, source: packet.source, destination: packet.destination}
 	h.judgingAccess.Lock()
@@ -295,10 +372,21 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 
 func (h *nfqueueHandler) judge(key flowKey, judgement *nfqueueJudgement) {
 	packet := judgement.packet
+	judgeDestination := packet.destination
+	if (packet.protocol == uint8(header.TCPProtocolNumber) || packet.protocol == uint8(header.UDPProtocolNumber)) && packet.destination.Port() == 53 {
+		sourceAddr := packet.source.Addr().Unmap()
+		if sourceAddr.Is4() {
+			if h.dnsServer4.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+				judgeDestination = netip.AddrPortFrom(h.dnsServer4, 53)
+			}
+		} else if h.dnsServer6.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+			judgeDestination = netip.AddrPortFrom(h.dnsServer6, 53)
+		}
+	}
 	verdict := h.handler.JudgeFlow(
 		packet.protocol,
 		packet.source,
-		packet.destination,
+		judgeDestination,
 		packet.firstPacket,
 	)
 	for {

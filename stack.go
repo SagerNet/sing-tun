@@ -58,6 +58,11 @@ func NewStack(
 	stack string,
 	options StackOptions,
 ) (Stack, error) {
+	handler, err := wrapStackHandler(options)
+	if err != nil {
+		return nil, err
+	}
+	options.Handler = handler
 	switch stack {
 	case "", "go":
 		return NewGo(options)

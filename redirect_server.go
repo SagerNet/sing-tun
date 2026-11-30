@@ -26,6 +26,13 @@ type RedirectServer struct {
 	ctx                 context.Context
 	handler             N.TCPConnectionHandlerEx
 	packetHandler       AutoRedirectHandler
+	tunOptions          *Options
+	interfaceFinder     control.InterfaceFinder
+	useNFTables         bool
+	dnsServer4          netip.Addr
+	dnsServer6          netip.Addr
+	hijackDNS           bool
+	udpNat              *UDPNat
 	logger              logger.Logger
 	listenAddress       netip.Addr
 	transparent         bool
@@ -48,17 +55,45 @@ func (s *RedirectServer) ListenerFileDescriptor() (int, error) {
 	})
 }
 
-func NewRedirectServer(ctx context.Context, handler N.TCPConnectionHandlerEx, logger logger.Logger, listenAddress netip.Addr) *RedirectServer {
+func NewRedirectServer(
+	ctx context.Context,
+	handler N.TCPConnectionHandlerEx,
+	logger logger.Logger,
+	listenAddress netip.Addr,
+	tunOptions *Options,
+	interfaceFinder control.InterfaceFinder,
+) *RedirectServer {
 	return &RedirectServer{
-		ctx:           ctx,
-		handler:       handler,
-		logger:        logger,
-		listenAddress: listenAddress,
-		connections:   make(map[*net.TCPConn]struct{}),
+		ctx:             ctx,
+		handler:         handler,
+		tunOptions:      tunOptions,
+		interfaceFinder: interfaceFinder,
+		logger:          logger,
+		listenAddress:   listenAddress,
+		connections:     make(map[*net.TCPConn]struct{}),
 	}
 }
 
 func (s *RedirectServer) Start() error {
+	if s.tunOptions != nil && s.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+		s.hijackDNS = len(s.tunOptions.DNSAddress) == 0
+		if !s.useNFTables {
+			inet4DNS, err := s.tunOptions.Inet4DNSAddress()
+			if err != nil {
+				return err
+			}
+			if len(inet4DNS) > 0 {
+				s.dnsServer4 = inet4DNS[0]
+			}
+		}
+		inet6DNS, err := s.tunOptions.Inet6DNSAddress()
+		if err != nil {
+			return err
+		}
+		if len(inet6DNS) > 0 {
+			s.dnsServer6 = inet6DNS[0]
+		}
+	}
 	var listenConfig net.ListenConfig
 	// listenConfig.KeepAlive = C.TCPKeepAliveInitial
 	listenConfig.KeepAlive = 10 * time.Minute
@@ -78,7 +113,7 @@ func (s *RedirectServer) Start() error {
 		return err
 	}
 	s.listener = listener.(*net.TCPListener)
-	if s.packetHandler != nil {
+	if s.packetHandler != nil && s.dnsServer6.IsValid() {
 		var conn net.PacketConn
 		conn, err = listenConfig.ListenPacket(s.ctx, "udp6", "[::]:0")
 		if err != nil {
@@ -91,6 +126,23 @@ func (s *RedirectServer) Start() error {
 			conn.Close()
 			s.listener.Close()
 			return err
+		}
+		if !s.hijackDNS {
+			s.udpNat = NewUDPNat(UDPNatOptions{
+				Handler: s.packetHandler,
+				Prepare: func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
+					return true, s.ctx, userData.(N.PacketWriter), nil
+				},
+				Timeout:   time.Minute,
+				Mapping:   NATMappingAddressAndPortDependent,
+				Filtering: NATFilteringAddressAndPortDependent,
+			})
+			err = s.udpNat.Start()
+			if err != nil {
+				conn.Close()
+				s.listener.Close()
+				return err
+			}
 		}
 		s.packetConn = packetConn
 		go s.loopPacketIn()
@@ -115,6 +167,9 @@ func (s *RedirectServer) Close() error {
 	err := s.listener.Close()
 	if s.packetConn != nil {
 		err = E.Errors(err, s.packetConn.Close())
+	}
+	if s.udpNat != nil {
+		err = E.Errors(err, s.udpNat.Close())
 	}
 	for conn := range connections {
 		_ = conn.SetLinger(0)
@@ -169,6 +224,19 @@ func (s *RedirectServer) loopIn() {
 			}
 			destination = M.SocksaddrFromNetIP(originalDestination).Unwrap()
 		}
+		if destination.Port == 53 {
+			if s.useNFTables {
+				if s.dnsServer6.IsValid() && source.Addr.Is6() && source.Addr.IsLinkLocalUnicast() {
+					destination = M.SocksaddrFrom(s.dnsServer6, 53)
+				}
+			} else if source.Addr.Is4() {
+				if s.dnsServer4.IsValid() && isIPTablesDNSHijackSource(source.Addr, s.tunOptions, s.interfaceFinder) {
+					destination = M.SocksaddrFrom(s.dnsServer4, 53)
+				}
+			} else if s.dnsServer6.IsValid() && isIPTablesDNSHijackSource(source.Addr, s.tunOptions, s.interfaceFinder) {
+				destination = M.SocksaddrFrom(s.dnsServer6, 53)
+			}
+		}
 		s.access.Lock()
 		if s.connections == nil {
 			s.access.Unlock()
@@ -199,14 +267,21 @@ func (s *RedirectServer) loopPacketIn() {
 		if controlMessage == nil {
 			continue
 		}
-		s.packetHandler.NewDNSPacket(buffer[:n], M.SocksaddrFromNet(source).Unwrap(), M.SocksaddrFrom(M.AddrFromIP(controlMessage.Dst), 53), &redirectPacketWriter{
+		sourceAddr := M.SocksaddrFromNet(source).Unwrap()
+		destinationAddr := M.SocksaddrFrom(s.dnsServer6, 53)
+		writer := &redirectPacketWriter{
 			packetConn: s.packetConn,
 			source:     source,
 			controlMessage: ipv6.ControlMessage{
 				Src:     controlMessage.Dst,
 				IfIndex: controlMessage.IfIndex,
 			},
-		})
+		}
+		if s.hijackDNS {
+			s.packetHandler.NewDNSPacket(buffer[:n], sourceAddr, destinationAddr, writer)
+		} else {
+			s.udpNat.NewPacket([][]byte{buffer[:n]}, sourceAddr, destinationAddr, writer)
+		}
 	}
 }
 
