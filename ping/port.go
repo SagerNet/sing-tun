@@ -26,7 +26,7 @@ type familyEndpoint struct {
 type Port struct {
 	ctx         context.Context
 	logger      logger.ContextLogger
-	controlFunc func(destination netip.Addr) control.Func
+	controlFunc control.Func
 	timeout     time.Duration
 
 	returnAccess sync.Mutex
@@ -36,7 +36,7 @@ type Port struct {
 	inet6 familyEndpoint
 }
 
-func NewPort(ctx context.Context, logger logger.ContextLogger, controlFunc func(destination netip.Addr) control.Func, timeout time.Duration) *Port {
+func NewPort(ctx context.Context, logger logger.ContextLogger, controlFunc control.Func, timeout time.Duration) *Port {
 	if timeout <= 0 {
 		timeout = defaultFlowTimeout
 	}
@@ -150,11 +150,7 @@ func (p *Port) endpointFor(isIPv6 bool) (*Destination, error) {
 	if endpoint.destination != nil && !endpoint.destination.IsClosed() {
 		return endpoint.destination, nil
 	}
-	var controlFunc control.Func
-	if p.controlFunc != nil {
-		controlFunc = p.controlFunc(unspecAddr)
-	}
-	destination, err := connectDestination(p.ctx, p.logger, controlFunc, unspecAddr, portWriter{p}, p.timeout, &endpoint.requests)
+	destination, err := connectDestination(p.ctx, p.logger, p.controlFunc, unspecAddr, portWriter{p}, p.timeout, &endpoint.requests)
 	if err != nil {
 		return nil, err
 	}
