@@ -223,8 +223,9 @@ func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresse
 		return it.Addr().Is4()
 	})
 	if chain.dnsHijack {
+		skipPreMatch := !r.hasAddressFilter() && len(r.tunOptions.DNSAddress) == 0
 		action := func(protocol string) []string {
-			if chain.kind == iptablesKindFilter {
+			if chain.kind == iptablesKindFilter && skipPreMatch {
 				return []string{"-j", "RETURN"}
 			}
 			if chain.kind == iptablesKindNAT && !chain.family.isIPv6 && protocol == "udp" {
@@ -251,7 +252,7 @@ func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresse
 			if chain.family.isIPv6 {
 				for _, protocol := range []string{"udp", "tcp"} {
 					linkLocalAction := []string{"-j", "RETURN"}
-					if protocol == "tcp" && chain.family.tproxy && chain.kind == iptablesKindNAT {
+					if protocol == "tcp" && chain.family.tproxy && (chain.kind == iptablesKindNAT || (chain.kind == iptablesKindFilter && !skipPreMatch)) {
 						linkLocalAction = []string{"-g", chain.next}
 					}
 					err := iptablesRun(chain.family.path, slices.Concat([]string{
@@ -376,18 +377,6 @@ func (r *autoRedirect) iptablesAddExcludeRules(builder *iptablesBuilder, hook ip
 		for _, uidRange := range options.ExcludeUID {
 			builder.add("-m", "owner", "--uid-owner", iptablesUIDRange(uidRange), "-j", "RETURN")
 		}
-	}
-	routeAddress := options.Inet4RouteAddress
-	routeExcludeAddress := options.Inet4RouteExcludeAddress
-	if builder.family.isIPv6 {
-		routeAddress = options.Inet6RouteAddress
-		routeExcludeAddress = options.Inet6RouteExcludeAddress
-	}
-	builder.includeOnly(common.Map(routeAddress, func(it netip.Prefix) iptablesMatch {
-		return iptablesMatch{positive: []string{"-d", it.String()}, negative: []string{"!", "-d", it.String()}}
-	}))
-	for _, prefix := range routeExcludeAddress {
-		builder.add("-d", prefix.String(), "-j", "RETURN")
 	}
 	builder.localGate(hook, kind, dnsHijack)
 }

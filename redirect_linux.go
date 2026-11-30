@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,14 +45,15 @@ type autoRedirect struct {
 	bypassRouteTableIndex        int
 	bypassRouteAccess            sync.Mutex
 	bypassRouteActive            bool
-	bypassIncludeAddresses       []netip.Prefix
-	bypassExcludeAddresses       []netip.Prefix
+	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
 	enableIPv6                   bool
 	iptablesPath                 string
 	ip6tablesPath                string
 	useNFTables                  bool
+	nftablesAccess               sync.Mutex
+	nftablesActive               bool
 	androidVPNService            bool
 	nfqueueHandler               *nfqueueHandler
 	preroutingReject             bool
@@ -62,6 +64,8 @@ type autoRedirect struct {
 	tproxyRouteTableIndex        int
 	redirectRouteAccess          sync.Mutex
 	redirectRoutesActive         bool
+	tunFallbackIPv4Active        bool
+	tunFallbackIPv6Active        bool
 	androidVPNServiceRuleAccess  sync.Mutex
 	androidVPNServiceRules       []*netlink.Rule
 	androidVPNServiceRulesActive bool
@@ -119,16 +123,78 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.tunOptions.autoRedirectIPTablesDNS = !r.useNFTables
 	return r, nil
 }
 
+type routeAddresses struct {
+	include4        []netip.Prefix
+	include6        []netip.Prefix
+	exclude4        []netip.Prefix
+	exclude6        []netip.Prefix
+	dynamicInclude4 bool
+	dynamicInclude6 bool
+}
+
+func (r *autoRedirect) hasRouteAddressConfig() bool {
+	return len(r.tunOptions.Inet4RouteAddress) > 0 || len(r.tunOptions.Inet6RouteAddress) > 0 || r.routeAddressSet != nil
+}
+
+func (r *autoRedirect) hasRouteExcludeAddressConfig() bool {
+	return len(r.tunOptions.Inet4RouteExcludeAddress) > 0 || len(r.tunOptions.Inet6RouteExcludeAddress) > 0 || r.routeAddressSet != nil
+}
+
+func (r *autoRedirect) hasAddressFilter() bool {
+	return r.hasRouteAddressConfig() || r.hasRouteExcludeAddressConfig()
+}
+
+func (r *autoRedirect) loadRouteAddressSets() (routeAddresses, error) {
+	addresses := routeAddresses{
+		include4: slices.Clone(r.tunOptions.Inet4RouteAddress),
+		include6: slices.Clone(r.tunOptions.Inet6RouteAddress),
+		exclude4: slices.Clone(r.tunOptions.Inet4RouteExcludeAddress),
+		exclude6: slices.Clone(r.tunOptions.Inet6RouteExcludeAddress),
+	}
+	if r.routeAddressSet != nil {
+		dynamicInclude, dynamicExclude, err := r.routeAddressSet()
+		if err != nil {
+			return routeAddresses{}, E.Cause(err, "fetch route address set")
+		}
+		for _, prefix := range dynamicInclude {
+			if prefix.Addr().Is4() {
+				addresses.include4 = append(addresses.include4, prefix)
+				addresses.dynamicInclude4 = true
+			} else if prefix.Addr().Is6() {
+				addresses.include6 = append(addresses.include6, prefix)
+				addresses.dynamicInclude6 = true
+			}
+		}
+		for _, prefix := range dynamicExclude {
+			if prefix.Addr().Is4() {
+				addresses.exclude4 = append(addresses.exclude4, prefix)
+			} else if prefix.Addr().Is6() {
+				addresses.exclude6 = append(addresses.exclude6, prefix)
+			}
+		}
+	}
+	return addresses, nil
+}
+
 func (r *autoRedirect) Start() error {
+	var addresses routeAddresses
+	if r.hasAddressFilter() {
+		var err error
+		addresses, err = r.loadRouteAddressSets()
+		if err != nil {
+			return err
+		}
+	}
 	err := r.startRedirectServer()
 	if err != nil {
 		return err
 	}
 	r.configureMarks(r.tproxyEnabled())
-	err = r.startNFQueue()
+	err = r.startNFQueue(addresses)
 	if err != nil {
 		_ = r.Close()
 		return E.Cause(err, "start nfqueue")
@@ -152,12 +218,12 @@ func (r *autoRedirect) Start() error {
 		}
 		err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 			r.cleanupNFTables()
-			setupErr := r.setupNFTables()
+			setupErr := r.setupNFTables(addresses)
 			if setupErr != nil {
 				return E.Cause(setupErr, "setup nftables")
 			}
 			if r.tunOptions.AutoRedirectMarkMode {
-				setupErr = r.setupRedirectRoutes()
+				setupErr = r.setupRedirectRoutes(addresses)
 				if setupErr != nil {
 					return E.Cause(setupErr, "setup redirect routes")
 				}
@@ -172,7 +238,7 @@ func (r *autoRedirect) Start() error {
 		return nil
 	}
 	r.cleanupIPTables()
-	err = r.setupRedirectRoutes()
+	err = r.setupRedirectRoutes(addresses)
 	if err != nil {
 		_ = r.Close()
 		return E.Cause(err, "setup redirect routes")
@@ -183,7 +249,7 @@ func (r *autoRedirect) Start() error {
 			_ = r.Close()
 			return E.Cause(err, "setup android vpn service rules")
 		}
-		r.setupBypassRoute()
+		r.setupBypassRoute(addresses)
 	}
 	err = r.setupIPTables()
 	if err != nil {
@@ -198,6 +264,39 @@ func (r *autoRedirect) Start() error {
 		}
 	})
 	return nil
+}
+
+func (r *autoRedirect) UpdateRouteAddressSet() error {
+	if !r.hasAddressFilter() {
+		return nil
+	}
+	addresses, err := r.loadRouteAddressSets()
+	if err != nil {
+		return err
+	}
+	if r.useNFTables {
+		return runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			nftErr := r.nftablesUpdateRouteAddressSet(addresses)
+			var routeErr error
+			if r.tunOptions.AutoRedirectMarkMode {
+				routeErr = r.reconcileTunFallbackRoutes(addresses)
+			}
+			return E.Errors(nftErr, routeErr)
+		})
+	}
+	if r.nfqueueHandler != nil {
+		filter, filterErr := buildNFQueueAddressFilter(addresses)
+		if filterErr != nil {
+			return filterErr
+		}
+		r.nfqueueHandler.addressFilter.Store(filter)
+	}
+	routeErr := r.reconcileTunFallbackRoutes(addresses)
+	var bypassErr error
+	if r.androidVPNService {
+		bypassErr = r.updateBypassRouteAddresses(addresses)
+	}
+	return E.Errors(routeErr, bypassErr)
 }
 
 func (r *autoRedirect) registerNetworkCallback(callback NetworkUpdateCallback) {
@@ -332,7 +431,8 @@ func (r *autoRedirect) startRedirectServer() error {
 	} else {
 		listenAddress = netip.IPv4Unspecified()
 	}
-	server := NewRedirectServer(r.ctx, r.handler, r.logger, listenAddress)
+	server := NewRedirectServer(r.ctx, r.handler, r.logger, listenAddress, r.tunOptions, r.interfaceFinder)
+	server.useNFTables = r.useNFTables
 	if r.tproxyEnabled() {
 		server.transparent = true
 		server.listenMark = r.tunOptions.AutoRedirectOutputMark
@@ -350,19 +450,50 @@ func (r *autoRedirect) startRedirectServer() error {
 
 const tcpOptionMultipathTCP = 30
 
-func (r *autoRedirect) startNFQueue() error {
+func (r *autoRedirect) startNFQueue(addresses routeAddresses) error {
 	handler := &nfqueueHandler{
-		handler:    r.handler,
-		logger:     r.logger,
-		queue:      r.effectiveNFQueue(),
-		inputMark:  r.tunOptions.AutoRedirectInputMark,
-		outputMark: r.tunOptions.AutoRedirectOutputMark,
-		resetMark:  r.tunOptions.AutoRedirectResetMark,
-		tproxyMark: r.tproxyMark,
-		markMask:   r.packetMarkMask,
+		handler:         r.handler,
+		tunOptions:      r.tunOptions,
+		interfaceFinder: r.interfaceFinder,
+		logger:          r.logger,
+		queue:           r.effectiveNFQueue(),
+		inputMark:       r.tunOptions.AutoRedirectInputMark,
+		outputMark:      r.tunOptions.AutoRedirectOutputMark,
+		resetMark:       r.tunOptions.AutoRedirectResetMark,
+		tproxyMark:      r.tproxyMark,
+		markMask:        r.packetMarkMask,
 		// A queue verdict leaves the whole iptables mangle hook, while nftables base chains
 		// continue on NF_ACCEPT.
 		repeatOnAccept: !r.useNFTables,
+	}
+	if !r.useNFTables {
+		if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+			if r.enableIPv4 {
+				dns4, err := r.tunOptions.Inet4DNSAddress()
+				if err != nil {
+					return err
+				}
+				if len(dns4) > 0 {
+					handler.dnsServer4 = dns4[0]
+				}
+			}
+			if r.enableIPv6 {
+				dns6, err := r.tunOptions.Inet6DNSAddress()
+				if err != nil {
+					return err
+				}
+				if len(dns6) > 0 {
+					handler.dnsServer6 = dns6[0]
+				}
+			}
+		}
+		if r.hasAddressFilter() {
+			filter, err := buildNFQueueAddressFilter(addresses)
+			if err != nil {
+				return err
+			}
+			handler.addressFilter.Store(filter)
+		}
 	}
 	err := runInNetworkNamespace(r.tunOptions.NetNs, handler.Start)
 	if err != nil {

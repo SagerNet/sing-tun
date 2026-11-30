@@ -18,7 +18,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (r *autoRedirect) setupNFTables() error {
+func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+
 	nft, err := nftables.New()
 	if err != nil {
 		return E.Cause(err, "create nftables connection")
@@ -29,6 +32,11 @@ func (r *autoRedirect) setupNFTables() error {
 		Name:   r.tableName,
 		Family: nftables.TableFamilyINet,
 	})
+
+	err = r.nftablesCreateAddressSets(nft, table, addresses, false)
+	if err != nil {
+		return err
+	}
 
 	err = r.interfaceFinder.Update()
 	if err != nil {
@@ -334,6 +342,7 @@ func (r *autoRedirect) setupNFTables() error {
 	if err != nil {
 		return E.Cause(err, "flush nftables")
 	}
+	r.nftablesActive = true
 	if r.tunOptions.NetNs == "" {
 		r.startDockerFirewallMonitor()
 		err = r.configureDockerFirewall(false)
@@ -367,6 +376,11 @@ func (r *autoRedirect) updateNetworkAddresses() error {
 }
 
 func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+	if !r.nftablesActive {
+		return nil
+	}
 	err := r.interfaceFinder.Update()
 	if err != nil {
 		return E.Cause(err, "update interfaces")
@@ -401,11 +415,39 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 	return nft.Flush()
 }
 
+func (r *autoRedirect) nftablesUpdateRouteAddressSet(addresses routeAddresses) error {
+	if !r.hasAddressFilter() {
+		return nil
+	}
+	r.nftablesAccess.Lock()
+	defer r.nftablesAccess.Unlock()
+	if !r.nftablesActive {
+		return nil
+	}
+	nft, err := nftables.New()
+	if err != nil {
+		return E.Cause(err, "create nftables connection")
+	}
+	defer nft.CloseLasting()
+	table, err := nft.ListTableOfFamily(r.tableName, nftables.TableFamilyINet)
+	if err != nil {
+		return E.Cause(err, "list nftables table")
+	}
+	err = r.nftablesCreateAddressSets(nft, table, addresses, true)
+	if err != nil {
+		return err
+	}
+	return nft.Flush()
+}
+
 func (r *autoRedirect) cleanupNFTables() {
 	r.unregisterNetworkCallback()
 	r.stopDockerFirewallMonitor()
+	r.nftablesAccess.Lock()
+	r.nftablesActive = false
 	nft, err := nftables.New()
 	if err != nil {
+		r.nftablesAccess.Unlock()
 		return
 	}
 	nft.DelTable(&nftables.Table{
@@ -415,6 +457,7 @@ func (r *autoRedirect) cleanupNFTables() {
 	_ = r.configureOpenWRTFirewall4(nft, true)
 	_ = nft.Flush()
 	_ = nft.CloseLasting()
+	r.nftablesAccess.Unlock()
 	if r.tunOptions.NetNs == "" {
 		err = r.configureDockerFirewall(true)
 		if err != nil && r.logger != nil {
