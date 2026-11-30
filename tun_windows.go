@@ -43,7 +43,6 @@ type NativeTun struct {
 	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
-	weakHostSendDisabled     map[interfaceFamily]string
 	interfaceChangeListener  *winipcfg.InterfaceChangeCallback
 	defaultInterfaceListener *list.Element[DefaultInterfaceUpdateCallback]
 }
@@ -192,7 +191,6 @@ func (t *NativeTun) Start() error {
 		return err
 	}
 	t.routeFamilies = routeFamilies(routeRanges)
-	t.weakHostSendDisabled = make(map[interfaceFamily]string)
 	interfaceChangeListener, err := winipcfg.RegisterInterfaceChangeCallback(func(_ winipcfg.MibNotificationType, _ *winipcfg.MibIPInterfaceRow) {
 		t.enforceInterfaceOptions(luid)
 	})
@@ -635,7 +633,6 @@ func (t *NativeTun) Close() error {
 		if t.defaultInterfaceListener != nil {
 			t.options.InterfaceMonitor.UnregisterCallback(t.defaultInterfaceListener)
 		}
-		t.restoreWeakHostSend()
 		if t.options.AutoRoute {
 			windnsapi.FlushResolverCache()
 		}

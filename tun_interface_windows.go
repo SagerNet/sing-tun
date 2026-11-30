@@ -91,48 +91,25 @@ func (t *NativeTun) enforceInterfaceOptions(tunInterface winipcfg.LUID) {
 			if err == nil {
 				interfaceName = interfaceRow.Alias()
 			}
-			err = setWeakHostSend(row.InterfaceLUID, family, false)
+			// InitializeIpInterfaceEntry fills exactly the values that SetIpInterfaceEntry skips.
+			var updateRow winipcfg.MibIPInterfaceRow
+			updateRow.Init()
+			updateRow.Family = family
+			updateRow.InterfaceLUID = row.InterfaceLUID
+			updateRow.WeakHostSend = false
+			err = updateRow.Set()
 			if err != nil {
 				if t.options.Logger != nil {
 					t.options.Logger.Error(E.Cause(err, "disable ", addressFamilyName(family), " weak host send on ", interfaceName))
 				}
 				continue
 			}
-			_, loaded := t.weakHostSendDisabled[key]
-			if !loaded {
-				t.weakHostSendDisabled[key] = interfaceName
-				if t.options.Logger != nil {
-					t.options.Logger.Info("disabled ", addressFamilyName(family), " weak host send on ", interfaceName,
-						" while the TUN is running, as it makes Windows ignore interface binding")
-				}
+			if t.options.Logger != nil {
+				t.options.Logger.Info("disabled ", addressFamilyName(family), " weak host send on ", interfaceName,
+					", as it makes Windows ignore interface binding")
 			}
 		}
 	}
-}
-
-func (t *NativeTun) restoreWeakHostSend() {
-	t.interfaceAccess.Lock()
-	defer t.interfaceAccess.Unlock()
-	for disabled, name := range t.weakHostSendDisabled {
-		_, err := disabled.luid.IPInterface(disabled.family)
-		if err != nil {
-			continue
-		}
-		err = setWeakHostSend(disabled.luid, disabled.family, true)
-		if err != nil && t.options.Logger != nil {
-			t.options.Logger.Error(E.Cause(err, "restore ", addressFamilyName(disabled.family), " weak host send on ", name))
-		}
-	}
-}
-
-// InitializeIpInterfaceEntry fills exactly the values that SetIpInterfaceEntry skips.
-func setWeakHostSend(luid winipcfg.LUID, family winipcfg.AddressFamily, enabled bool) error {
-	var row winipcfg.MibIPInterfaceRow
-	row.Init()
-	row.Family = family
-	row.InterfaceLUID = luid
-	row.WeakHostSend = enabled
-	return row.Set()
 }
 
 func addressFamilyName(family winipcfg.AddressFamily) string {
