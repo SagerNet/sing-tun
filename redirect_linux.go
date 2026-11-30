@@ -47,6 +47,9 @@ type autoRedirect struct {
 	suPath                  string
 	routeAddressSet         *[]*netipx.IPSet
 	routeExcludeAddressSet  *[]*netipx.IPSet
+	outputMarkMask          uint32
+	ctMarkMask              uint32
+	tunFlowMark             uint32
 	nfqueueHandler          *nfqueueHandler
 	nfqueueEnabled          bool
 	preroutingReject        bool
@@ -62,6 +65,25 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	if options.TunOptions.AutoRedirectInputMark == 0 {
 		options.TunOptions.AutoRedirectInputMark = DefaultAutoRedirectInputMark
 	}
+	if options.TunOptions.AutoRedirectOutputMark == 0 {
+		options.TunOptions.AutoRedirectOutputMark = DefaultAutoRedirectOutputMark
+	}
+	if options.TunOptions.AutoRedirectResetMark == 0 {
+		options.TunOptions.AutoRedirectResetMark = DefaultAutoRedirectResetMark
+	}
+	inputMark := options.TunOptions.AutoRedirectInputMark
+	outputMark := options.TunOptions.AutoRedirectOutputMark
+	resetMark := options.TunOptions.AutoRedirectResetMark
+	if inputMark == outputMark || inputMark == resetMark || outputMark == resetMark {
+		return nil, E.New("auto_redirect marks must be distinct")
+	}
+	ctMarkMask := inputMark | outputMark
+	tunFlowMark := ctMarkMask
+	if tunFlowMark == inputMark {
+		tunFlowMark = ctMarkMask &^ outputMark
+	} else if tunFlowMark == outputMark {
+		tunFlowMark = ctMarkMask &^ inputMark
+	}
 	r := &autoRedirect{
 		tunOptions:             options.TunOptions,
 		ctx:                    options.Context,
@@ -74,6 +96,9 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		customRedirectPortFunc: options.CustomRedirectPort,
 		routeAddressSet:        options.RouteAddressSet,
 		routeExcludeAddressSet: options.RouteExcludeAddressSet,
+		outputMarkMask:         autoRedirectOutputMarkMask(inputMark, outputMark, resetMark),
+		ctMarkMask:             ctMarkMask,
+		tunFlowMark:            tunFlowMark,
 	}
 	if options.TunOptions.NetNs != "" {
 		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
@@ -185,8 +210,8 @@ func (r *autoRedirect) Start() error {
 				Logger:     r.logger,
 				Queue:      r.effectiveNFQueue(),
 				InputMark:  r.tunOptions.AutoRedirectInputMark,
-				OutputMark: r.effectiveOutputMark(),
-				ResetMark:  r.effectiveResetMark(),
+				OutputMark: r.tunOptions.AutoRedirectOutputMark,
+				ResetMark:  r.tunOptions.AutoRedirectResetMark,
 				MarkMask:   r.packetMarkMask,
 			}); err != nil {
 				r.logger.Warn("nfqueue not available, pre-match disabled (missing nfnetlink_queue and nft_queue kernel module?): ", err)
@@ -309,40 +334,22 @@ func (r *autoRedirect) redirectPort() uint16 {
 	return r.redirectServer.Port()
 }
 
-func (r *autoRedirect) effectiveOutputMark() uint32 {
-	if r.tunOptions.AutoRedirectOutputMark != 0 {
-		return r.tunOptions.AutoRedirectOutputMark
+func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
 	}
-	return DefaultAutoRedirectOutputMark
-}
-
-func (r *autoRedirect) effectiveResetMark() uint32 {
-	if r.tunOptions.AutoRedirectResetMark != 0 {
-		return r.tunOptions.AutoRedirectResetMark
-	}
-	return DefaultAutoRedirectResetMark
-}
-
-func (r *autoRedirect) effectiveMarkMask() uint32 {
-	return r.tunOptions.AutoRedirectInputMark | r.effectiveOutputMark() | r.effectiveResetMark()
+	return mask
 }
 
 func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
-	if mark == r.tunOptions.AutoRedirectInputMark || mark == r.effectiveResetMark() {
-		return math.MaxUint32
+	if mark == r.tunOptions.AutoRedirectOutputMark {
+		return r.outputMarkMask
 	}
-	return r.effectiveMarkMask()
-}
-
-func (r *autoRedirect) tunFlowMark() uint32 {
-	inputMark := r.tunOptions.AutoRedirectInputMark
-	outputMark := r.effectiveOutputMark()
-	for _, mark := range []uint32{r.effectiveMarkMask(), r.effectiveResetMark()} {
-		if mark != inputMark && mark != outputMark {
-			return mark
-		}
-	}
-	return inputMark
+	return math.MaxUint32
 }
 
 func (r *autoRedirect) effectiveNFQueue() uint16 {

@@ -199,7 +199,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 						&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 						&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
 					},
-					r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark()),
+					r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark),
 					[]expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn}},
 				),
 			})
@@ -210,12 +210,12 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 			Table: table,
 			Chain: chain,
 			Exprs: append(
-				r.nftablesMarkMatch(true, expr.CmpOpEq, r.effectiveOutputMark()),
+				r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunOptions.AutoRedirectOutputMark),
 				&expr.Counter{},
 				&expr.Verdict{Kind: expr.VerdictReturn},
 			),
 		})
-		for _, mark := range []uint32{r.tunOptions.AutoRedirectInputMark, r.tunFlowMark()} {
+		for _, mark := range []uint32{r.tunOptions.AutoRedirectInputMark, r.tunFlowMark} {
 			nft.AddRule(&nftables.Rule{
 				Table: table,
 				Chain: chain,
@@ -856,7 +856,7 @@ func (r *autoRedirect) nftablesCreateMark(nft *nftables.Conn, table *nftables.Ta
 		Exprs: slices.Concat(
 			r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
 			[]expr.Any{&expr.Counter{}},
-			r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark()),
+			r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark),
 			r.nftablesMarkSet(true, r.tunOptions.AutoRedirectInputMark),
 		),
 	})
@@ -1266,7 +1266,7 @@ func (r *autoRedirect) nftablesCreateUnreachable(
 	case chain.Hooknum == nftables.ChainHookPrerouting && !r.preroutingReject:
 		exprs = slices.Concat(
 			exprs,
-			r.nftablesMarkSet(false, r.effectiveResetMark()),
+			r.nftablesMarkSet(false, r.tunOptions.AutoRedirectResetMark),
 			[]expr.Any{&expr.Verdict{Kind: expr.VerdictReturn}},
 		)
 	default:
@@ -1291,7 +1291,7 @@ func (r *autoRedirect) nftablesCreateResetReturn(nft *nftables.Conn, table *nfta
 		Table: table,
 		Chain: chain,
 		Exprs: append(
-			r.nftablesMarkMatch(false, expr.CmpOpEq, r.effectiveResetMark()),
+			r.nftablesMarkMatch(false, expr.CmpOpEq, r.tunOptions.AutoRedirectResetMark),
 			&expr.Verdict{Kind: expr.VerdictReturn},
 		),
 	})
@@ -1308,7 +1308,7 @@ func (r *autoRedirect) nftablesCreateResetReject(nft *nftables.Conn, table *nfta
 					&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 1},
 					&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{uint8(family)}},
 				},
-				r.nftablesMarkMatch(false, expr.CmpOpEq, r.effectiveResetMark()),
+				r.nftablesMarkMatch(false, expr.CmpOpEq, r.tunOptions.AutoRedirectResetMark),
 				[]expr.Any{&expr.Counter{}, &expr.Reject{}},
 			),
 		})
@@ -1327,7 +1327,7 @@ func (r *autoRedirect) nftablesCreateTCPReset(nft *nftables.Conn, table *nftable
 				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
 			},
-			r.nftablesMarkMatch(false, expr.CmpOpEq, r.effectiveResetMark()),
+			r.nftablesMarkMatch(false, expr.CmpOpEq, r.tunOptions.AutoRedirectResetMark),
 			[]expr.Any{
 				&expr.Counter{},
 				&expr.Reject{Type: unix.NFT_REJECT_TCP_RST},

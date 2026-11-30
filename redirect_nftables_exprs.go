@@ -27,7 +27,7 @@ func nftablesMarkRegister(conntrack bool, store bool) expr.Any {
 }
 
 func (r *autoRedirect) nftablesMarkMatch(conntrack bool, op expr.CmpOp, mark uint32) []expr.Any {
-	markMask := r.effectiveMarkMask()
+	markMask := r.ctMarkMask
 	if !conntrack {
 		markMask = r.packetMarkMask(mark)
 	}
@@ -47,7 +47,7 @@ func (r *autoRedirect) nftablesMarkMatch(conntrack bool, op expr.CmpOp, mark uin
 // Loading the conntrack mark ends the rule for an untracked packet, while storing it alone is a
 // no-op there, so nothing that must still run for such packets may follow a conntrack update.
 func (r *autoRedirect) nftablesMarkSet(conntrack bool, mark uint32) []expr.Any {
-	markMask := r.effectiveMarkMask()
+	markMask := r.ctMarkMask
 	if !conntrack {
 		markMask = r.packetMarkMask(mark)
 	}

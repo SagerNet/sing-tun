@@ -669,13 +669,25 @@ func (t *NativeTun) rules() []*netlink.Rule {
 	priority6 := priority
 
 	if t.options.AutoRedirectMarkMode {
-		markMask := int(t.options.AutoRedirectInputMark | t.options.AutoRedirectOutputMark | t.options.AutoRedirectResetMark)
+		inputMark := t.options.AutoRedirectInputMark
+		if inputMark == 0 {
+			inputMark = DefaultAutoRedirectInputMark
+		}
+		outputMark := t.options.AutoRedirectOutputMark
+		if outputMark == 0 {
+			outputMark = DefaultAutoRedirectOutputMark
+		}
+		resetMark := t.options.AutoRedirectResetMark
+		if resetMark == 0 {
+			resetMark = DefaultAutoRedirectResetMark
+		}
+		outputMarkMask := int(int32(autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)))
 		if p4 {
 			it = netlink.NewRule()
 			it.Priority = priority
-			it.Mark = t.options.AutoRedirectOutputMark
+			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Goto = priority + 2
 			it.Family = unix.AF_INET
 			rules = append(rules, it)
@@ -683,7 +695,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 
 			it = netlink.NewRule()
 			it.Priority = priority
-			it.Mark = t.options.AutoRedirectInputMark
+			it.Mark = inputMark
 			it.MarkSet = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET
@@ -698,9 +710,9 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		if p6 {
 			it = netlink.NewRule()
 			it.Priority = priority6
-			it.Mark = t.options.AutoRedirectOutputMark
+			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Goto = priority6 + 2
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
@@ -708,7 +720,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 
 			it = netlink.NewRule()
 			it.Priority = priority6
-			it.Mark = t.options.AutoRedirectInputMark
+			it.Mark = inputMark
 			it.MarkSet = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET6
@@ -725,9 +737,9 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		if p4 {
 			it = netlink.NewRule()
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
-			it.Mark = t.options.AutoRedirectOutputMark
+			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET
@@ -736,9 +748,9 @@ func (t *NativeTun) rules() []*netlink.Rule {
 		if p6 {
 			it = netlink.NewRule()
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
-			it.Mark = t.options.AutoRedirectOutputMark
+			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET6
