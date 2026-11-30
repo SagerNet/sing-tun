@@ -12,18 +12,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (r *autoRedirect) setupBypassRoute() {
-	if r.routeAddressSet == nil {
+func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
+	if !r.hasAddressFilter() {
 		return
 	}
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
 	r.cleanupStaleRouteRules(r.androidVPNServiceRulePriority(), 0)
 	r.bypassRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.redirectRouteTableIndex, r.tproxyRouteTableIndex)
-	err := r.refreshBypassAddressesLocked()
-	if err == nil {
-		err = r.rebuildBypassRouteLocked()
-	}
+	r.bypassAddresses = addresses
+	err := r.rebuildBypassRouteLocked()
 	if err != nil {
 		r.cleanupBypassRouteLocked()
 		r.logger.Warn("address set destinations keep their pre-match bypass: setup bypass route: ", err)
@@ -41,27 +39,14 @@ func (r *autoRedirect) updateBypassRoute() error {
 	return r.rebuildBypassRouteLocked()
 }
 
-func (r *autoRedirect) UpdateRouteAddressSet() error {
+func (r *autoRedirect) updateBypassRouteAddresses(addresses routeAddresses) error {
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
 	if !r.bypassRouteActive {
 		return nil
 	}
-	err := r.refreshBypassAddressesLocked()
-	if err != nil {
-		return err
-	}
+	r.bypassAddresses = addresses
 	return r.rebuildBypassRouteLocked()
-}
-
-func (r *autoRedirect) refreshBypassAddressesLocked() error {
-	include, exclude, err := r.routeAddressSet()
-	if err != nil {
-		return E.Cause(err, "fetch route address set")
-	}
-	r.bypassIncludeAddresses = include
-	r.bypassExcludeAddresses = exclude
-	return nil
 }
 
 func (r *autoRedirect) cleanupBypassRoute() {
@@ -96,10 +81,14 @@ func (r *autoRedirect) rebuildBypassRouteLocked() error {
 
 func (r *autoRedirect) rebuildBypassRouteFamilyLocked(family int) error {
 	tunPrefixes := r.tunOptions.Inet4Address
+	include := r.bypassAddresses.include4
+	exclude := r.bypassAddresses.exclude4
 	if family == unix.AF_INET6 {
 		tunPrefixes = r.tunOptions.Inet6Address
+		include = r.bypassAddresses.include6
+		exclude = r.bypassAddresses.exclude6
 	}
-	set, err := bypassAddressSet(family, r.bypassIncludeAddresses, r.bypassExcludeAddresses, tunPrefixes)
+	set, err := bypassAddressSet(family, include, exclude, tunPrefixes)
 	if err != nil {
 		return E.Cause(err, "build bypass address set")
 	}
@@ -210,10 +199,6 @@ func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 	rule.Priority = r.androidVPNServiceRulePriority()
 	rule.Family = family
 	rule.Table = r.bypassRouteTableIndex
-	if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-		rule.Invert = true
-		rule.Dport = netlink.NewRulePortRange(53, 53)
-	}
 	return rule
 }
 

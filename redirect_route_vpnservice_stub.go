@@ -13,7 +13,7 @@ func (r *autoRedirect) updateAndroidVPNServiceRules() error {
 func (r *autoRedirect) cleanupAndroidVPNServiceRules() {
 }
 
-func (r *autoRedirect) setupBypassRoute() {
+func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
 }
 
 func (r *autoRedirect) updateBypassRoute() error {
@@ -23,6 +23,6 @@ func (r *autoRedirect) updateBypassRoute() error {
 func (r *autoRedirect) cleanupBypassRoute() {
 }
 
-func (r *autoRedirect) UpdateRouteAddressSet() error {
+func (r *autoRedirect) updateBypassRouteAddresses(addresses routeAddresses) error {
 	return nil
 }
