@@ -30,7 +30,7 @@ func (r *autoRedirect) setupRedirectRoutes() error {
 	r.cleanupRedirectRoutesLocked()
 	r.cleanupStaleRouteRules(redirectRouteRulePriority, 0)
 	if r.tproxyEnabled() {
-		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tunOptions.AutoRedirectTProxyMark)
+		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tproxyMark)
 	}
 	r.redirectRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.tproxyRouteTableIndex)
 	defer func() {
@@ -101,9 +101,9 @@ func (r *autoRedirect) tproxyRouteRule() *netlink.Rule {
 	rule := netlink.NewRule()
 	rule.Priority = redirectRouteRulePriority
 	rule.Family = unix.AF_INET6
-	rule.Mark = r.tunOptions.AutoRedirectTProxyMark
+	rule.Mark = r.tproxyMark
 	rule.MarkSet = true
-	rule.Mask = int(r.effectiveMarkMask())
+	rule.Mask = int(int32(r.packetMarkMask(r.tproxyMark)))
 	rule.Table = r.tproxyRouteTableIndex
 	return rule
 }
