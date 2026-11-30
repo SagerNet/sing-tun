@@ -6,14 +6,12 @@ import (
 	"net/netip"
 	"syscall"
 
-	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
-	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/sys/windows"
 )
 
-func connect(privileged bool, controlFunc control.Func, destination netip.Addr) (net.Conn, error) {
+func listenPacket(privileged bool, controlFunc control.Func, destination netip.Addr) (net.PacketConn, error) {
 	var listenConfig net.ListenConfig
 	listenConfig.Control = controlFunc
 	if destination.Is6() {
@@ -27,17 +25,11 @@ func connect(privileged bool, controlFunc control.Func, destination netip.Addr) 
 			})
 		})
 	}
-	var network string
-	if destination.Is4() {
-		network = "ip4:icmp"
-	} else {
+	network := "ip4:icmp"
+	bindAddress := "0.0.0.0"
+	if destination.Is6() {
 		network = "ip6:ipv6-icmp"
+		bindAddress = "::"
 	}
-	// A connected raw socket only receives messages from the connected peer, so transit routers'
-	// Time Exceeded replies needed by traceroute never arrive.
-	packetConn, err := listenConfig.ListenPacket(context.Background(), network, "")
-	if err != nil {
-		return nil, err
-	}
-	return bufio.NewBindPacketConn(packetConn, M.SocksaddrFrom(destination, 0).IPAddr()), nil
+	return listenConfig.ListenPacket(context.Background(), network, bindAddress)
 }

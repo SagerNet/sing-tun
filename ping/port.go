@@ -15,44 +15,40 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
-const flowEvictionSample = 16
+const defaultFlowTimeout = time.Minute
+
+type familyEndpoint struct {
+	access      sync.Mutex
+	destination *Destination
+	requests    requestTable
+}
 
 type Port struct {
 	ctx         context.Context
 	logger      logger.ContextLogger
 	controlFunc func(destination netip.Addr) control.Func
 	timeout     time.Duration
-	maxSize     int
 
 	returnAccess sync.Mutex
 	returnPaths  []tun.Return
 
-	flowAccess sync.Mutex
-	flows      map[flowKey]*Destination
-	lastSweep  time.Time
+	inet4 familyEndpoint
+	inet6 familyEndpoint
 }
 
-type flowKey struct {
-	source      netip.Addr
-	destination netip.Addr
-	identifier  uint16
-}
-
-func NewPort(ctx context.Context, logger logger.ContextLogger, controlFunc func(destination netip.Addr) control.Func, timeout time.Duration, maxSize int) *Port {
+func NewPort(ctx context.Context, logger logger.ContextLogger, controlFunc func(destination netip.Addr) control.Func, timeout time.Duration) *Port {
 	if timeout <= 0 {
-		panic("invalid timeout")
+		timeout = defaultFlowTimeout
 	}
-	if maxSize <= 0 {
-		panic("invalid max size")
-	}
-	return &Port{
+	port := &Port{
 		ctx:         ctx,
 		logger:      logger,
 		controlFunc: controlFunc,
 		timeout:     timeout,
-		maxSize:     maxSize,
-		flows:       make(map[flowKey]*Destination),
 	}
+	port.inet4.requests.init(timeout)
+	port.inet6.requests.init(timeout)
+	return port
 }
 
 func (p *Port) PortAddresses() (netip.Addr, netip.Addr) {
@@ -99,9 +95,8 @@ func (p *Port) WritePackets(packets [][]byte) error {
 
 func (p *Port) writePacket(packet []byte) error {
 	var (
-		source      netip.Addr
 		destination netip.Addr
-		identifier  uint16
+		isIPv6      bool
 	)
 	switch header.IPVersion(packet) {
 	case header.IPv4Version:
@@ -113,9 +108,7 @@ func (p *Port) writePacket(packet []byte) error {
 		if icmpHdr.Type() != header.ICMPv4Echo || icmpHdr.Code() != 0 {
 			return nil
 		}
-		source = ipHdr.SourceAddr()
 		destination = ipHdr.DestinationAddr()
-		identifier = icmpHdr.Ident()
 	case header.IPv6Version:
 		ipHdr := header.IPv6(packet)
 		if !ipHdr.IsValid(len(packet)) || ipHdr.TransportProtocol() != header.ICMPv6ProtocolNumber || ipHdr.PayloadLength() < header.ICMPv6MinimumSize {
@@ -125,80 +118,48 @@ func (p *Port) writePacket(packet []byte) error {
 		if icmpHdr.Type() != header.ICMPv6EchoRequest || icmpHdr.Code() != 0 {
 			return nil
 		}
-		source = ipHdr.SourceAddr()
 		destination = ipHdr.DestinationAddr()
-		identifier = icmpHdr.Ident()
+		isIPv6 = true
 	default:
 		return nil
 	}
-	flow, err := p.flowFor(source, destination, identifier)
+	endpoint, err := p.endpointFor(isIPv6)
 	if err != nil {
 		return E.Cause(err, "connect ICMP flow to ", destination)
 	}
-	err = flow.WritePacket(buf.As(packet))
-	if err != nil {
-		flow.Close()
-		return err
+	err = endpoint.WritePacket(buf.As(packet))
+	if err != nil && E.IsClosed(err) && p.ctx.Err() == nil {
+		endpoint, err = p.endpointFor(isIPv6)
+		if err != nil {
+			return E.Cause(err, "connect ICMP flow to ", destination)
+		}
+		err = endpoint.WritePacket(buf.As(packet))
 	}
-	return nil
+	return err
 }
 
-func (p *Port) flowFor(source netip.Addr, destination netip.Addr, identifier uint16) (*Destination, error) {
-	key := flowKey{source: source, destination: destination, identifier: identifier}
-	p.flowAccess.Lock()
-	defer p.flowAccess.Unlock()
-	now := time.Now()
-	if now.Sub(p.lastSweep) >= p.timeout {
-		p.lastSweep = now
-		for oldKey, oldFlow := range p.flows {
-			if oldFlow.IsClosed() {
-				delete(p.flows, oldKey)
-			}
-		}
+func (p *Port) endpointFor(isIPv6 bool) (*Destination, error) {
+	endpoint := &p.inet4
+	unspecAddr := netip.IPv4Unspecified()
+	if isIPv6 {
+		endpoint = &p.inet6
+		unspecAddr = netip.IPv6Unspecified()
 	}
-	flow, loaded := p.flows[key]
-	if loaded && !flow.IsClosed() {
-		return flow, nil
-	}
-	if !loaded && len(p.flows) >= p.maxSize {
-		p.evictFlowLocked()
+	endpoint.access.Lock()
+	defer endpoint.access.Unlock()
+	if endpoint.destination != nil && !endpoint.destination.IsClosed() {
+		return endpoint.destination, nil
 	}
 	var controlFunc control.Func
 	if p.controlFunc != nil {
-		controlFunc = p.controlFunc(destination)
+		controlFunc = p.controlFunc(unspecAddr)
 	}
-	flow, err := ConnectDestination(p.ctx, p.logger, controlFunc, destination, portWriter{p}, p.timeout)
+	destination, err := connectDestination(p.ctx, p.logger, controlFunc, unspecAddr, portWriter{p}, p.timeout, &endpoint.requests)
 	if err != nil {
 		return nil, err
 	}
-	p.flows[key] = flow
-	return flow, nil
-}
-
-func (p *Port) evictFlowLocked() {
-	var (
-		visited      int
-		oldestKey    flowKey
-		oldestFlow   *Destination
-		oldestActive time.Time
-	)
-	for key, flow := range p.flows {
-		if flow.IsClosed() {
-			delete(p.flows, key)
-		} else if lastActive := flow.lastActive.Load(); oldestFlow == nil || lastActive.Before(oldestActive) {
-			oldestKey = key
-			oldestFlow = flow
-			oldestActive = lastActive
-		}
-		visited++
-		if visited >= flowEvictionSample {
-			break
-		}
-	}
-	if len(p.flows) >= p.maxSize {
-		oldestFlow.Close()
-		delete(p.flows, oldestKey)
-	}
+	endpoint.destination = destination
+	return destination, nil
 }
 
 type portWriter struct {
@@ -222,12 +183,14 @@ func (w portWriter) WritePacket(packet []byte) error {
 }
 
 func (p *Port) Close() error {
-	p.flowAccess.Lock()
-	defer p.flowAccess.Unlock()
 	var errs []error
-	for key, flow := range p.flows {
-		errs = append(errs, flow.Close())
-		delete(p.flows, key)
+	for _, endpoint := range []*familyEndpoint{&p.inet4, &p.inet6} {
+		endpoint.access.Lock()
+		if endpoint.destination != nil {
+			errs = append(errs, endpoint.destination.Close())
+			endpoint.destination = nil
+		}
+		endpoint.access.Unlock()
 	}
 	return E.Errors(errs...)
 }

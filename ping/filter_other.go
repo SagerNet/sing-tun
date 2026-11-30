@@ -2,7 +2,8 @@
 
 package ping
 
-type identFilterState struct{}
+import "net"
 
-func (c *Conn) updateIdentFilter(wireIdentifier uint16) {
+func setICMPFilter(packetConn net.PacketConn, isIPv6 bool) error {
+	return nil
 }

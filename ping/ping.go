@@ -2,6 +2,7 @@ package ping
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/netip"
 	"reflect"
@@ -22,27 +23,27 @@ import (
 )
 
 type Conn struct {
-	ctx          context.Context
-	privileged   bool
-	conn         net.Conn
-	controlConn  net.Conn
-	destination  netip.Addr
-	source       common.TypedValue[netip.Addr]
-	closed       atomic.Bool
-	identFilter  identFilterState
-	readMsg      func(b, oob []byte) (n, oobn int, addr netip.Addr, err error)
-	writeAccess  sync.Mutex
-	lastTTL      int
-	lastHopLimit int
+	ctx              context.Context
+	privileged       bool
+	closer           io.Closer
+	packetConn       net.PacketConn
+	ipConn           *net.IPConn
+	udpConn          *net.UDPConn
+	unprivilegedConn *UnprivilegedConn
+	destination      netip.Addr
+	source           common.TypedValue[netip.Addr]
+	closed           atomic.Bool
+	readMsg          func(b, oob []byte) (n, oobn int, addr netip.Addr, err error)
+	writeAccess      sync.Mutex
+	lastTTL          int
 }
 
 func Connect(ctx context.Context, privileged bool, controlFunc control.Func, destination netip.Addr, idleTimeout time.Duration) (*Conn, error) {
 	c := &Conn{
-		ctx:          ctx,
-		privileged:   privileged,
-		destination:  destination,
-		lastTTL:      -1,
-		lastHopLimit: -1,
+		ctx:         ctx,
+		privileged:  privileged,
+		destination: destination,
+		lastTTL:     -1,
 	}
 	err := c.connect(controlFunc, idleTimeout)
 	if err != nil {
@@ -51,45 +52,80 @@ func Connect(ctx context.Context, privileged bool, controlFunc control.Func, des
 	return c, nil
 }
 
-func (c *Conn) connect(controlFunc control.Func, idleTimeout time.Duration) (err error) {
+func (c *Conn) connect(controlFunc control.Func, idleTimeout time.Duration) error {
 	if c.isLinuxUnprivileged() {
-		c.conn, err = newUnprivilegedConn(c.ctx, controlFunc, c.destination, idleTimeout)
-	} else {
-		c.conn, err = connect(c.privileged, controlFunc, c.destination)
+		unprivilegedConn, err := newUnprivilegedConn(c.ctx, controlFunc, c.destination, idleTimeout)
+		if err != nil {
+			return err
+		}
+		c.unprivilegedConn = unprivilegedConn
+		c.closer = unprivilegedConn
+		c.readMsg = unprivilegedConn.ReadMsg
+		return nil
 	}
+	packetConn, err := listenPacket(c.privileged, controlFunc, c.destination)
 	if err != nil {
 		return err
 	}
-	if ipConn, isIPConn := common.Cast[*net.IPConn](c.conn); isIPConn {
-		c.controlConn = ipConn
+	c.packetConn = packetConn
+	c.closer = packetConn
+	switch conn := packetConn.(type) {
+	case *net.IPConn:
+		c.ipConn = conn
 		c.readMsg = func(b, oob []byte) (n, oobn int, addr netip.Addr, err error) {
 			var ipAddr *net.IPAddr
-			n, oobn, _, ipAddr, err = ipConn.ReadMsgIP(b, oob)
+			n, oobn, _, ipAddr, err = conn.ReadMsgIP(b, oob)
 			if err == nil {
 				addr = M.AddrFromNet(ipAddr)
 			}
 			return
 		}
-	} else if udpConn, isUDPConn := common.Cast[*net.UDPConn](c.conn); isUDPConn {
-		c.controlConn = udpConn
+	case *net.UDPConn:
+		c.udpConn = conn
 		c.readMsg = func(b, oob []byte) (n, oobn int, addr netip.Addr, err error) {
 			var addrPort netip.AddrPort
-			n, oobn, _, addrPort, err = udpConn.ReadMsgUDPAddrPort(b, oob)
+			n, oobn, _, addrPort, err = conn.ReadMsgUDPAddrPort(b, oob)
 			if err == nil {
 				addr = addrPort.Addr()
 			}
 			return
 		}
-	} else if unprivilegedConn, isUnprivilegedConn := c.conn.(*UnprivilegedConn); isUnprivilegedConn {
-		c.readMsg = unprivilegedConn.ReadMsg
-	} else {
-		return E.New("unsupported conn type: ", reflect.TypeOf(c.conn))
+	default:
+		_ = packetConn.Close()
+		return E.New("unsupported conn type: ", reflect.TypeOf(packetConn))
 	}
-	return
+	return nil
 }
 
 func (c *Conn) isLinuxUnprivileged() bool {
 	return (runtime.GOOS == "linux" || runtime.GOOS == "android") && !c.privileged
+}
+
+func (c *Conn) writeTo(payload []byte, destination netip.Addr, ttl int) error {
+	if c.unprivilegedConn != nil {
+		return common.Error(c.unprivilegedConn.WriteTo(payload, destination, ttl))
+	}
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if ttl >= 0 && ttl != c.lastTTL {
+		var err error
+		if !c.destination.Is6() {
+			err = ipv4.NewPacketConn(c.packetConn).SetTTL(ttl)
+		} else {
+			err = ipv6.NewPacketConn(c.packetConn).SetHopLimit(ttl)
+		}
+		if err != nil {
+			return err
+		}
+		c.lastTTL = ttl
+	}
+	if !c.destination.Is6() {
+		destination = destination.Unmap()
+	}
+	if c.ipConn != nil {
+		return common.Error(c.ipConn.WriteToIP(payload, &net.IPAddr{IP: destination.AsSlice(), Zone: destination.Zone()}))
+	}
+	return common.Error(c.udpConn.WriteToUDPAddrPort(payload, netip.AddrPortFrom(destination, 0)))
 }
 
 func (c *Conn) ReadIP(buffer *buf.Buffer) error {
@@ -98,7 +134,6 @@ func (c *Conn) ReadIP(buffer *buf.Buffer) error {
 			oob := ipv4.NewControlMessage(ipv4.FlagTTL)
 			buffer.Advance(header.IPv4MinimumSize)
 			var ttl int
-			// tos int
 			n, oobn, addr, err := c.readMsg(buffer.FreeBytes(), oob)
 			if err != nil {
 				return err
@@ -119,7 +154,6 @@ func (c *Conn) ReadIP(buffer *buf.Buffer) error {
 			}
 			ipHdr := header.IPv4(buffer.ExtendHeader(header.IPv4MinimumSize))
 			ipHdr.Encode(&header.IPv4Fields{
-				// TOS:         uint8(tos),
 				SrcAddr:     addr,
 				DstAddr:     c.source.Load(),
 				Protocol:    uint8(header.ICMPv4ProtocolNumber),
@@ -128,13 +162,13 @@ func (c *Conn) ReadIP(buffer *buf.Buffer) error {
 			})
 			ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
 		} else {
-			oob := make([]byte, 1024)
+			var oob [1024]byte
 			buffer.Advance(header.IPv6MinimumSize)
 			var (
 				hopLimit     int
 				trafficClass int
 			)
-			n, oobn, addr, err := c.readMsg(buffer.FreeBytes(), oob)
+			n, oobn, addr, err := c.readMsg(buffer.FreeBytes(), oob[:])
 			if err != nil {
 				return err
 			}
@@ -171,91 +205,52 @@ func (c *Conn) ReadIP(buffer *buf.Buffer) error {
 			})
 		}
 	} else {
-		if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "windows" {
-			// An unconnected SOCK_RAW IPv4 socket delivers the full packet including the IP
-			// header via ReadMsgIP, whereas ReadFrom strips it.
-			n, _, _, err := c.readMsg(buffer.FreeBytes(), nil)
-			if err != nil {
-				return err
-			}
-			buffer.Truncate(n)
-		} else {
-			_, err := buffer.ReadOnceFrom(c.conn)
-			if err != nil {
-				return err
-			}
+		n, _, _, err := c.readMsg(buffer.FreeBytes(), nil)
+		if err != nil {
+			return err
 		}
-		if !c.destination.Is6() {
-			ipHdr := header.IPv4(buffer.Bytes())
-			if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
-				// MacOS have different TotalLen and FragOff in ipv4 header from socket api:
-				// https://stackoverflow.com/questions/13829712/mac-changes-ip-total-length-field/15881825#15881825
-				// but in the tun api still same data format as other system
-				ipHdr.SetTotalLength(ipHdr.TotalLengthDarwinRaw())
-				ipHdr.SetFlagsFragmentOffset(ipHdr.FlagsDarwinRaw(), ipHdr.FragmentOffsetDarwinRaw())
-			}
-			if !ipHdr.IsValid(buffer.Len()) {
-				return E.New("invalid IPv4 header received")
-			}
-			if ipHdr.PayloadLength() < header.ICMPv4MinimumSize {
-				return E.New("invalid ICMPv4 header received")
-			}
-			ipHdr.SetDestinationAddr(c.source.Load())
-			ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
-			icmpHdr := header.ICMPv4(ipHdr.Payload())
-			if icmpHdr.Type() == header.ICMPv4EchoReply {
-				if !c.isLinuxUnprivileged() {
-					icmpHdr.SetIdent(^icmpHdr.Ident())
-				}
-				icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
-			}
-		} else {
-			ipHdr := header.IPv6(buffer.Bytes())
-			if !ipHdr.IsValid(buffer.Len()) {
-				return E.New("invalid IPv6 header received")
-			}
-			ipHdr.SetDestinationAddr(c.source.Load())
-			icmpHdr := header.ICMPv6(ipHdr.Payload())
-			if !c.isLinuxUnprivileged() {
-				icmpHdr.SetIdent(^icmpHdr.Ident())
-			}
-			icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
-				Header: icmpHdr,
-				Src:    ipHdr.SourceAddressSlice(),
-				Dst:    ipHdr.DestinationAddressSlice(),
-			}))
+		buffer.Truncate(n)
+		if buffer.Len() < header.IPv4MinimumSize {
+			return E.New("invalid IPv4 header received")
+		}
+		ipHdr := header.IPv4(buffer.Bytes())
+		if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+			// MacOS have different TotalLen and FragOff in ipv4 header from socket api:
+			// https://stackoverflow.com/questions/13829712/mac-changes-ip-total-length-field/15881825#15881825
+			// but in the tun api still same data format as other system
+			ipHdr.SetTotalLength(ipHdr.TotalLengthDarwinRaw())
+			ipHdr.SetFlagsFragmentOffset(ipHdr.FlagsDarwinRaw(), ipHdr.FragmentOffsetDarwinRaw())
+		}
+		if !ipHdr.IsValid(buffer.Len()) {
+			return E.New("invalid IPv4 header received")
+		}
+		if ipHdr.PayloadLength() < header.ICMPv4MinimumSize {
+			return E.New("invalid ICMPv4 header received")
+		}
+		ipHdr.SetDestinationAddr(c.source.Load())
+		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+		icmpHdr := header.ICMPv4(ipHdr.Payload())
+		if icmpHdr.Type() == header.ICMPv4EchoReply {
+			icmpHdr.SetIdent(^icmpHdr.Ident())
+			icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
 		}
 	}
 	return nil
 }
 
 func (c *Conn) ReadICMP(buffer *buf.Buffer) error {
+	n, _, _, err := c.readMsg(buffer.FreeBytes(), nil)
+	if err != nil {
+		return err
+	}
+	buffer.Truncate(n)
 	if !c.isLinuxUnprivileged() && !c.destination.Is6() {
-		if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "windows" {
-			// An unconnected SOCK_RAW IPv4 socket delivers the full packet including the IP
-			// header via ReadMsgIP, whereas ReadFrom strips it.
-			n, _, _, err := c.readMsg(buffer.FreeBytes(), nil)
-			if err != nil {
-				return err
-			}
-			buffer.Truncate(n)
-		} else {
-			_, err := buffer.ReadOnceFrom(c.conn)
-			if err != nil {
-				return err
-			}
-		}
 		ipHdr := header.IPv4(buffer.Bytes())
 		buffer.Advance(int(ipHdr.HeaderLength()))
-
 		icmpHdr := header.ICMPv4(buffer.Bytes())
 		icmpHdr.SetIdent(^icmpHdr.Ident())
 		icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
 		return nil
-	}
-	_, err := buffer.ReadOnceFrom(c.conn)
-	if err != nil {
-		return err
 	}
 	if c.destination.Is6() && !c.isLinuxUnprivileged() {
 		icmpHdr := header.ICMPv6(buffer.Bytes())
@@ -271,49 +266,32 @@ func (c *Conn) ReadICMP(buffer *buf.Buffer) error {
 
 func (c *Conn) WriteIP(buffer *buf.Buffer) error {
 	defer buffer.Release()
-	c.writeAccess.Lock()
-	defer c.writeAccess.Unlock()
 	if !c.destination.Is6() {
 		ipHdr := header.IPv4(buffer.Bytes())
+		ttl := -1
 		if !c.isLinuxUnprivileged() {
-			ttl := int(ipHdr.TTL())
-			if ttl != c.lastTTL {
-				err := ipv4.NewConn(c.controlConn).SetTTL(ttl)
-				if err != nil {
-					return err
-				}
-				c.lastTTL = ttl
-			}
+			ttl = int(ipHdr.TTL())
 			icmpHdr := header.ICMPv4(ipHdr.Payload())
 			icmpHdr.SetIdent(^icmpHdr.Ident())
 			icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
-			c.updateIdentFilter(icmpHdr.Ident())
 		}
 		c.source.Store(M.AddrFromIP(ipHdr.SourceAddressSlice()))
-		return common.Error(c.conn.Write(ipHdr.Payload()))
-	} else {
-		ipHdr := header.IPv6(buffer.Bytes())
-		if !c.isLinuxUnprivileged() {
-			hopLimit := int(ipHdr.HopLimit())
-			if hopLimit != c.lastHopLimit {
-				err := ipv6.NewConn(c.controlConn).SetHopLimit(hopLimit)
-				if err != nil {
-					return err
-				}
-				c.lastHopLimit = hopLimit
-			}
-			icmpHdr := header.ICMPv6(ipHdr.Payload())
-			icmpHdr.SetIdent(^icmpHdr.Ident())
-			icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
-				Header: icmpHdr,
-				Src:    ipHdr.SourceAddressSlice(),
-				Dst:    ipHdr.DestinationAddressSlice(),
-			}))
-			c.updateIdentFilter(icmpHdr.Ident())
-		}
-		c.source.Store(M.AddrFromIP(ipHdr.SourceAddressSlice()))
-		return common.Error(c.conn.Write(ipHdr.Payload()))
+		return c.writeTo(ipHdr.Payload(), ipHdr.DestinationAddr(), ttl)
 	}
+	ipHdr := header.IPv6(buffer.Bytes())
+	hopLimit := -1
+	if !c.isLinuxUnprivileged() {
+		hopLimit = int(ipHdr.HopLimit())
+		icmpHdr := header.ICMPv6(ipHdr.Payload())
+		icmpHdr.SetIdent(^icmpHdr.Ident())
+		icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+			Header: icmpHdr,
+			Src:    ipHdr.SourceAddressSlice(),
+			Dst:    ipHdr.DestinationAddressSlice(),
+		}))
+	}
+	c.source.Store(M.AddrFromIP(ipHdr.SourceAddressSlice()))
+	return c.writeTo(ipHdr.Payload(), ipHdr.DestinationAddr(), hopLimit)
 }
 
 func (c *Conn) WriteICMP(buffer *buf.Buffer) error {
@@ -333,7 +311,7 @@ func (c *Conn) WriteICMP(buffer *buf.Buffer) error {
 			}))
 		}
 	}
-	return common.Error(c.conn.Write(buffer.Bytes()))
+	return c.writeTo(buffer.Bytes(), c.destination, -1)
 }
 
 func (c *Conn) SetLocalAddr(addr netip.Addr) {
@@ -341,12 +319,15 @@ func (c *Conn) SetLocalAddr(addr netip.Addr) {
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	return c.conn.SetReadDeadline(t)
+	if c.unprivilegedConn != nil {
+		return c.unprivilegedConn.SetReadDeadline(t)
+	}
+	return c.packetConn.SetReadDeadline(t)
 }
 
 func (c *Conn) Close() error {
 	defer c.closed.Store(true)
-	return c.conn.Close()
+	return c.closer.Close()
 }
 
 func (c *Conn) IsClosed() bool {

@@ -9,52 +9,181 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+
+	"golang.org/x/net/ipv4"
 )
 
 const (
 	// Although its theoretical maximum may be 64k, I don’t yet know of any practical use case for that. For memory-usage reasons, I’m just using a 2k buffer.
 	maxICMPPacketSize = 2048
-	requestsLimit     = 1024
+	requestsLimit     = 4096
 )
 
 type PacketWriter interface {
 	WritePacket(packet []byte) error
 }
 
-type Destination struct {
-	conn          *Conn
-	ctx           context.Context
-	logger        logger.ContextLogger
-	destination   netip.Addr
-	writer        PacketWriter
-	timeout       time.Duration
-	lastActive    common.TypedValue[time.Time]
-	requestAccess sync.Mutex
-	requests      map[pingRequest]int
-	requestSlots  []trackedPingRequest
-	requestHead   int
-	requestTail   int
-	requestFree   int
-}
-
-type pingRequest struct {
-	Source      netip.Addr
-	Destination netip.Addr
-	Identifier  uint16
-	Sequence    uint16
+type requestKey struct {
+	destination    netip.Addr
+	wireIdentifier uint16
+	sequence       uint16
 }
 
 type trackedPingRequest struct {
-	request   pingRequest
-	createdAt time.Time
-	previous  int
-	next      int
+	key        requestKey
+	source     netip.Addr
+	identifier uint16
+	createdAt  time.Time
+	previous   int
+	next       int
+}
+
+type requestTable struct {
+	access    sync.Mutex
+	timeout   time.Duration
+	requests  map[requestKey]int
+	slots     []trackedPingRequest
+	head      int
+	tail      int
+	free      int
+	nextIdent uint16
+}
+
+func (t *requestTable) init(timeout time.Duration) {
+	t.timeout = timeout
+	t.requests = make(map[requestKey]int)
+	t.head = -1
+	t.tail = -1
+	t.free = -1
+}
+
+func (t *requestTable) register(source netip.Addr, destination netip.Addr, identifier uint16, sequence uint16, now time.Time) requestKey {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.pruneLocked(now)
+	wireIdentifier := ^identifier
+	key := requestKey{
+		destination:    destination,
+		wireIdentifier: wireIdentifier,
+		sequence:       sequence,
+	}
+	if existingIndex, loaded := t.requests[key]; loaded {
+		existing := &t.slots[existingIndex]
+		if existing.source == source && existing.identifier == identifier {
+			t.removeAtLocked(existingIndex)
+		} else {
+			for {
+				t.nextIdent++
+				candidate := t.nextIdent
+				if candidate == identifier {
+					continue
+				}
+				candidateKey := requestKey{
+					destination:    destination,
+					wireIdentifier: candidate,
+					sequence:       sequence,
+				}
+				if _, taken := t.requests[candidateKey]; !taken {
+					key = candidateKey
+					break
+				}
+			}
+		}
+	}
+	if len(t.requests) >= requestsLimit {
+		t.removeAtLocked(t.head)
+	}
+	entry := trackedPingRequest{
+		key:        key,
+		source:     source,
+		identifier: identifier,
+		createdAt:  now,
+		previous:   t.tail,
+		next:       -1,
+	}
+	var slotIndex int
+	if t.free >= 0 {
+		slotIndex = t.free
+		t.free = t.slots[slotIndex].next
+		t.slots[slotIndex] = entry
+	} else {
+		slotIndex = len(t.slots)
+		t.slots = append(t.slots, entry)
+	}
+	if t.tail >= 0 {
+		t.slots[t.tail].next = slotIndex
+	} else {
+		t.head = slotIndex
+	}
+	t.tail = slotIndex
+	t.requests[key] = slotIndex
+	return key
+}
+
+func (t *requestTable) take(key requestKey) (source netip.Addr, identifier uint16, loaded bool) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	slotIndex, loaded := t.requests[key]
+	if !loaded {
+		return netip.Addr{}, 0, false
+	}
+	entry := &t.slots[slotIndex]
+	source = entry.source
+	identifier = entry.identifier
+	t.removeAtLocked(slotIndex)
+	return source, identifier, true
+}
+
+func (t *requestTable) remove(key requestKey) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	if slotIndex, loaded := t.requests[key]; loaded {
+		t.removeAtLocked(slotIndex)
+	}
+}
+
+func (t *requestTable) pruneLocked(now time.Time) {
+	for t.head >= 0 && now.Sub(t.slots[t.head].createdAt) > t.timeout {
+		t.removeAtLocked(t.head)
+	}
+}
+
+func (t *requestTable) removeAtLocked(slotIndex int) {
+	entry := &t.slots[slotIndex]
+	if entry.previous >= 0 {
+		t.slots[entry.previous].next = entry.next
+	} else {
+		t.head = entry.next
+	}
+	if entry.next >= 0 {
+		t.slots[entry.next].previous = entry.previous
+	} else {
+		t.tail = entry.previous
+	}
+	delete(t.requests, entry.key)
+	*entry = trackedPingRequest{
+		previous: -1,
+		next:     t.free,
+	}
+	t.free = slotIndex
+}
+
+type Destination struct {
+	conn       *Conn
+	ctx        context.Context
+	logger     logger.ContextLogger
+	isIPv6     bool
+	writer     PacketWriter
+	timeout    time.Duration
+	lastActive common.TypedValue[time.Time]
+	requests   *requestTable
 }
 
 func ConnectDestination(
@@ -64,6 +193,20 @@ func ConnectDestination(
 	destination netip.Addr,
 	writer PacketWriter,
 	timeout time.Duration,
+) (*Destination, error) {
+	var requests requestTable
+	requests.init(timeout)
+	return connectDestination(ctx, logger, controlFunc, destination, writer, timeout, &requests)
+}
+
+func connectDestination(
+	ctx context.Context,
+	logger logger.ContextLogger,
+	controlFunc control.Func,
+	destination netip.Addr,
+	writer PacketWriter,
+	timeout time.Duration,
+	requests *requestTable,
 ) (*Destination, error) {
 	var (
 		conn *Conn
@@ -82,16 +225,13 @@ func ConnectDestination(
 		return nil, err
 	}
 	d := &Destination{
-		conn:        conn,
-		ctx:         ctx,
-		logger:      logger,
-		destination: destination,
-		writer:      writer,
-		timeout:     timeout,
-		requests:    make(map[pingRequest]int),
-		requestHead: -1,
-		requestTail: -1,
-		requestFree: -1,
+		conn:     conn,
+		ctx:      ctx,
+		logger:   logger,
+		isIPv6:   destination.Is6(),
+		writer:   writer,
+		timeout:  timeout,
+		requests: requests,
 	}
 	d.lastActive.Store(time.Now())
 	go d.loopRead()
@@ -110,87 +250,212 @@ func (d *Destination) loopRead() {
 			d.logger.ErrorContext(d.ctx, E.Cause(err, "set read deadline for ICMP conn"))
 		}
 		buffer := buf.NewSize(maxICMPPacketSize)
-		err = d.conn.ReadIP(buffer)
-		if err != nil {
-			buffer.Release()
-			if E.IsTimeout(err) {
-				continue
-			}
-			if !E.IsClosed(err) {
-				d.logger.ErrorContext(d.ctx, E.Cause(err, "receive ICMP echo reply"))
-			}
-			return
-		}
-		if !d.destination.Is6() {
-			ipHdr := header.IPv4(buffer.Bytes())
-			if !ipHdr.IsValid(buffer.Len()) {
-				d.logger.ErrorContext(d.ctx, E.New("invalid IPv4 header received"))
-				continue
-			}
-			if ipHdr.PayloadLength() < header.ICMPv4MinimumSize {
-				d.logger.ErrorContext(d.ctx, E.New("invalid ICMPv4 header received"))
-				continue
-			}
-			icmpHdr := header.ICMPv4(ipHdr.Payload())
-			if d.needFilter() {
-				switch icmpHdr.Type() {
-				case header.ICMPv4EchoReply:
-					request := pingRequest{Source: ipHdr.DestinationAddr(), Destination: ipHdr.SourceAddr(), Identifier: icmpHdr.Ident(), Sequence: icmpHdr.Sequence()}
-					d.requestAccess.Lock()
-					loaded := d.removeRequest(request)
-					d.requestAccess.Unlock()
-					if !loaded {
-						continue
-					}
-					d.logger.TraceContext(d.ctx, "read ICMPv4 echo reply from ", ipHdr.SourceAddr(), " to ", ipHdr.DestinationAddr(), " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
-				case header.ICMPv4TimeExceeded, header.ICMPv4DstUnreachable:
-					if !d.rewriteICMPv4Error(ipHdr, icmpHdr) {
-						continue
-					}
-				default:
-					continue
+		if !d.isIPv6 {
+			if !d.readIPv4(buffer) {
+				buffer.Release()
+				if d.conn.IsClosed() {
+					return
 				}
-			} else {
-				d.logger.TraceContext(d.ctx, "read ICMPv4 echo reply from ", ipHdr.SourceAddr(), " to ", ipHdr.DestinationAddr(), " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+				continue
 			}
 		} else {
-			ipHdr := header.IPv6(buffer.Bytes())
-			if !ipHdr.IsValid(buffer.Len()) {
-				d.logger.ErrorContext(d.ctx, E.New("invalid IPv6 header received"))
+			if !d.readIPv6(buffer) {
+				buffer.Release()
+				if d.conn.IsClosed() {
+					return
+				}
 				continue
 			}
-			if ipHdr.PayloadLength() < header.ICMPv6MinimumSize {
-				d.logger.ErrorContext(d.ctx, E.New("invalid ICMPv6 header received"))
-				continue
-			}
-			icmpHdr := header.ICMPv6(ipHdr.Payload())
-			if d.needFilter() {
-				if icmpHdr.Type() != header.ICMPv6EchoReply {
-					continue
-				}
-				var requestExists bool
-				request := pingRequest{Source: ipHdr.DestinationAddr(), Destination: ipHdr.SourceAddr(), Identifier: icmpHdr.Ident(), Sequence: icmpHdr.Sequence()}
-				d.requestAccess.Lock()
-				requestExists = d.removeRequest(request)
-				d.requestAccess.Unlock()
-				if !requestExists {
-					continue
-				}
-			}
-			d.logger.TraceContext(d.ctx, "read ICMPv6 echo reply from ", ipHdr.SourceAddr(), " to ", ipHdr.DestinationAddr(), " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
 		}
 		d.lastActive.Store(time.Now())
-		err = d.writer.WritePacket(buffer.Bytes())
-		if err != nil {
-			d.logger.ErrorContext(d.ctx, E.Cause(err, "write ICMP echo reply"))
+		if d.writer != nil {
+			err = d.writer.WritePacket(buffer.Bytes())
+			if err != nil {
+				d.logger.ErrorContext(d.ctx, E.Cause(err, "write ICMP echo reply"))
+			}
 		}
 		buffer.Release()
 	}
 }
 
+func (d *Destination) readIPv4(buffer *buf.Buffer) bool {
+	if d.conn.isLinuxUnprivileged() {
+		oob := ipv4.NewControlMessage(ipv4.FlagTTL)
+		buffer.Advance(header.IPv4MinimumSize)
+		n, oobn, addr, err := d.conn.readMsg(buffer.FreeBytes(), oob)
+		if err != nil {
+			if !E.IsTimeout(err) {
+				if !E.IsClosed(err) {
+					d.logger.ErrorContext(d.ctx, E.Cause(err, "receive ICMP echo reply"))
+				}
+				_ = d.Close()
+			}
+			return false
+		}
+		if n < header.ICMPv4MinimumSize {
+			return false
+		}
+		buffer.Truncate(n)
+		var ttl int
+		if oobn > 0 {
+			var controlMessage ipv4.ControlMessage
+			if controlMessage.Parse(oob[:oobn]) == nil {
+				ttl = controlMessage.TTL
+			}
+		}
+		addr = addr.Unmap()
+		icmpHdr := header.ICMPv4(buffer.Bytes())
+		if icmpHdr.Type() != header.ICMPv4EchoReply {
+			return false
+		}
+		clientSource, originalIdent, loaded := d.requests.take(requestKey{
+			destination:    addr,
+			wireIdentifier: icmpHdr.Ident(),
+			sequence:       icmpHdr.Sequence(),
+		})
+		if !loaded {
+			return false
+		}
+		icmpHdr.SetIdent(originalIdent)
+		icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
+		ipHdr := header.IPv4(buffer.ExtendHeader(header.IPv4MinimumSize))
+		ipHdr.Encode(&header.IPv4Fields{
+			SrcAddr:     addr,
+			DstAddr:     clientSource,
+			Protocol:    uint8(header.ICMPv4ProtocolNumber),
+			TTL:         uint8(ttl),
+			TotalLength: uint16(buffer.Len()),
+		})
+		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+		d.logger.TraceContext(d.ctx, "read ICMPv4 echo reply from ", addr, " to ", clientSource, " id ", originalIdent, " seq ", icmpHdr.Sequence())
+		return true
+	}
+
+	n, _, _, err := d.conn.readMsg(buffer.FreeBytes(), nil)
+	if err != nil {
+		if !E.IsTimeout(err) {
+			if !E.IsClosed(err) {
+				d.logger.ErrorContext(d.ctx, E.Cause(err, "receive ICMP echo reply"))
+			}
+			_ = d.Close()
+		}
+		return false
+	}
+	buffer.Truncate(n)
+	if buffer.Len() < header.IPv4MinimumSize {
+		return false
+	}
+	ipHdr := header.IPv4(buffer.Bytes())
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		ipHdr.SetTotalLength(ipHdr.TotalLengthDarwinRaw())
+		ipHdr.SetFlagsFragmentOffset(ipHdr.FlagsDarwinRaw(), ipHdr.FragmentOffsetDarwinRaw())
+	}
+	if !ipHdr.IsValid(buffer.Len()) || ipHdr.PayloadLength() < header.ICMPv4MinimumSize {
+		return false
+	}
+	buffer.Truncate(int(ipHdr.TotalLength()))
+	icmpHdr := header.ICMPv4(ipHdr.Payload())
+	switch icmpHdr.Type() {
+	case header.ICMPv4EchoReply:
+		sourceAddr := ipHdr.SourceAddr()
+		clientSource, originalIdent, loaded := d.requests.take(requestKey{
+			destination:    sourceAddr,
+			wireIdentifier: icmpHdr.Ident(),
+			sequence:       icmpHdr.Sequence(),
+		})
+		if !loaded {
+			return false
+		}
+		icmpHdr.SetIdent(originalIdent)
+		icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
+		ipHdr.SetDestinationAddr(clientSource)
+		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+		d.logger.TraceContext(d.ctx, "read ICMPv4 echo reply from ", sourceAddr, " to ", clientSource, " id ", originalIdent, " seq ", icmpHdr.Sequence())
+		return true
+	case header.ICMPv4TimeExceeded, header.ICMPv4DstUnreachable:
+		return d.rewriteICMPv4Error(ipHdr, icmpHdr)
+	default:
+		return false
+	}
+}
+
+func (d *Destination) readIPv6(buffer *buf.Buffer) bool {
+	var oob [1024]byte
+	buffer.Advance(header.IPv6MinimumSize)
+	n, oobn, addr, err := d.conn.readMsg(buffer.FreeBytes(), oob[:])
+	if err != nil {
+		if !E.IsTimeout(err) {
+			if !E.IsClosed(err) {
+				d.logger.ErrorContext(d.ctx, E.Cause(err, "receive ICMP echo reply"))
+			}
+			_ = d.Close()
+		}
+		return false
+	}
+	if n < header.ICMPv6MinimumSize {
+		return false
+	}
+	buffer.Truncate(n)
+	var (
+		hopLimit     int
+		trafficClass int
+	)
+	if oobn > 0 {
+		controlMessage, parseErr := parseIPv6ControlMessage(oob[:oobn])
+		if parseErr == nil {
+			hopLimit = controlMessage.HopLimit
+			trafficClass = controlMessage.TrafficClass
+		}
+	}
+	addr = addr.Unmap().WithZone("")
+	icmpHdr := header.ICMPv6(buffer.Bytes())
+	var (
+		clientSource netip.Addr
+		loaded       bool
+	)
+	switch icmpHdr.Type() {
+	case header.ICMPv6EchoReply:
+		var originalIdent uint16
+		clientSource, originalIdent, loaded = d.requests.take(requestKey{
+			destination:    addr,
+			wireIdentifier: icmpHdr.Ident(),
+			sequence:       icmpHdr.Sequence(),
+		})
+		if !loaded {
+			return false
+		}
+		icmpHdr.SetIdent(originalIdent)
+		icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+			Header: icmpHdr,
+			Src:    addr.AsSlice(),
+			Dst:    clientSource.AsSlice(),
+		}))
+		d.logger.TraceContext(d.ctx, "read ICMPv6 echo reply from ", addr, " to ", clientSource, " id ", originalIdent, " seq ", icmpHdr.Sequence())
+	case header.ICMPv6TimeExceeded, header.ICMPv6DstUnreachable:
+		clientSource, loaded = d.rewriteICMPv6Error(addr, icmpHdr)
+		if !loaded {
+			return false
+		}
+	default:
+		return false
+	}
+	ipHdr := header.IPv6(buffer.ExtendHeader(header.IPv6MinimumSize))
+	ipHdr.Encode(&header.IPv6Fields{
+		TrafficClass:      uint8(trafficClass),
+		PayloadLength:     uint16(buffer.Len() - header.IPv6MinimumSize),
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		HopLimit:          uint8(hopLimit),
+		SrcAddr:           addr,
+		DstAddr:           clientSource,
+	})
+	return true
+}
+
 func (d *Destination) WritePacket(packet *buf.Buffer) error {
-	d.lastActive.Store(time.Now())
-	if !d.destination.Is6() {
+	defer packet.Release()
+	now := time.Now()
+	d.lastActive.Store(now)
+	if !d.isIPv6 {
 		ipHdr := header.IPv4(packet.Bytes())
 		if !ipHdr.IsValid(packet.Len()) {
 			return E.New("invalid IPv4 header")
@@ -198,26 +463,66 @@ func (d *Destination) WritePacket(packet *buf.Buffer) error {
 		if ipHdr.PayloadLength() < header.ICMPv4MinimumSize {
 			return E.New("invalid ICMPv4 header")
 		}
-		icmpHdr := header.ICMPv4(ipHdr.Payload())
-		if d.needFilter() {
-			d.registerRequest(pingRequest{Source: ipHdr.SourceAddr(), Destination: ipHdr.DestinationAddr(), Identifier: icmpHdr.Ident(), Sequence: icmpHdr.Sequence()})
+		source := ipHdr.SourceAddr()
+		destination := ipHdr.DestinationAddr()
+		rawPayload := ipHdr.Payload()
+		icmpHdr := header.ICMPv4(rawPayload)
+		key := d.requests.register(source, destination, icmpHdr.Ident(), icmpHdr.Sequence(), now)
+		wireBuffer := buf.NewSize(len(rawPayload))
+		defer wireBuffer.Release()
+		wirePayload := wireBuffer.Extend(len(rawPayload))
+		copy(wirePayload, rawPayload)
+		wireICMP := header.ICMPv4(wirePayload)
+		wireICMP.SetIdent(key.wireIdentifier)
+		wireICMP.SetChecksum(header.ICMPv4Checksum(wireICMP, 0))
+		ttl := -1
+		if !d.conn.isLinuxUnprivileged() {
+			ttl = int(ipHdr.TTL())
 		}
-		d.logger.TraceContext(d.ctx, "write ICMPv4 echo request from ", ipHdr.SourceAddr(), " to ", ipHdr.DestinationAddr(), " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
-	} else {
-		ipHdr := header.IPv6(packet.Bytes())
-		if !ipHdr.IsValid(packet.Len()) {
-			return E.New("invalid IPv6 header")
+		d.logger.TraceContext(d.ctx, "write ICMPv4 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+		err := d.conn.writeTo(wirePayload, destination, ttl)
+		if err != nil {
+			d.requests.remove(key)
+			return err
 		}
-		if ipHdr.PayloadLength() < header.ICMPv6MinimumSize {
-			return E.New("invalid ICMPv6 header")
-		}
-		icmpHdr := header.ICMPv6(ipHdr.Payload())
-		if d.needFilter() {
-			d.registerRequest(pingRequest{Source: ipHdr.SourceAddr(), Destination: ipHdr.DestinationAddr(), Identifier: icmpHdr.Ident(), Sequence: icmpHdr.Sequence()})
-		}
-		d.logger.TraceContext(d.ctx, "write ICMPv6 echo request from ", ipHdr.SourceAddr(), " to ", ipHdr.DestinationAddr(), " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+		return nil
 	}
-	return d.conn.WriteIP(packet)
+	ipHdr := header.IPv6(packet.Bytes())
+	if !ipHdr.IsValid(packet.Len()) {
+		return E.New("invalid IPv6 header")
+	}
+	if ipHdr.PayloadLength() < header.ICMPv6MinimumSize {
+		return E.New("invalid ICMPv6 header")
+	}
+	source := ipHdr.SourceAddr()
+	destination := ipHdr.DestinationAddr()
+	rawPayload := ipHdr.Payload()
+	icmpHdr := header.ICMPv6(rawPayload)
+	key := d.requests.register(source, destination, icmpHdr.Ident(), icmpHdr.Sequence(), now)
+	wireBuffer := buf.NewSize(len(rawPayload))
+	defer wireBuffer.Release()
+	wirePayload := wireBuffer.Extend(len(rawPayload))
+	copy(wirePayload, rawPayload)
+	wireICMP := header.ICMPv6(wirePayload)
+	wireICMP.SetIdent(key.wireIdentifier)
+	if !d.conn.isLinuxUnprivileged() {
+		wireICMP.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+			Header: wireICMP,
+			Src:    ipHdr.SourceAddressSlice(),
+			Dst:    ipHdr.DestinationAddressSlice(),
+		}))
+	}
+	hopLimit := -1
+	if !d.conn.isLinuxUnprivileged() {
+		hopLimit = int(ipHdr.HopLimit())
+	}
+	d.logger.TraceContext(d.ctx, "write ICMPv6 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
+	err := d.conn.writeTo(wirePayload, destination, hopLimit)
+	if err != nil {
+		d.requests.remove(key)
+		return err
+	}
+	return nil
 }
 
 func (d *Destination) rewriteICMPv4Error(ipHdr header.IPv4, icmpHdr header.ICMPv4) bool {
@@ -237,104 +542,57 @@ func (d *Destination) rewriteICMPv4Error(ipHdr header.IPv4, icmpHdr header.ICMPv
 	if innerICMP.Type() != header.ICMPv4Echo {
 		return false
 	}
-	originalIdent := ^innerICMP.Ident()
-	request := pingRequest{
-		Source:      ipHdr.DestinationAddr(),
-		Destination: innerIPHdr.DestinationAddr(),
-		Identifier:  originalIdent,
-		Sequence:    innerICMP.Sequence(),
-	}
-	d.requestAccess.Lock()
-	_, loaded := d.requests[request]
-	d.requestAccess.Unlock()
+	clientSource, originalIdent, loaded := d.requests.take(requestKey{
+		destination:    innerIPHdr.DestinationAddr(),
+		wireIdentifier: innerICMP.Ident(),
+		sequence:       innerICMP.Sequence(),
+	})
 	if !loaded {
 		return false
 	}
-	innerICMP.SetIdent(originalIdent)
-	innerICMP.SetChecksum(header.ICMPv4Checksum(innerICMP, 0))
-	innerIPHdr.SetSourceAddr(ipHdr.DestinationAddr())
+	innerICMP.SetIdentWithChecksumUpdate(originalIdent)
+	innerIPHdr.SetSourceAddr(clientSource)
 	innerIPHdr.SetChecksum(^innerIPHdr.CalculateChecksum())
 	icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
+	ipHdr.SetDestinationAddr(clientSource)
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
 	d.logger.TraceContext(d.ctx, "read ICMPv4 error type ", int(icmpHdr.Type()), " from ", ipHdr.SourceAddr(), " seq ", innerICMP.Sequence())
 	return true
 }
 
-func (d *Destination) needFilter() bool {
-	return !d.conn.isLinuxUnprivileged()
-}
-
-func (d *Destination) registerRequest(request pingRequest) {
-	d.requestAccess.Lock()
-	defer d.requestAccess.Unlock()
-	now := time.Now()
-	d.pruneRequests(now)
-	if existing, loaded := d.requests[request]; loaded {
-		d.removeRequestAt(existing)
+func (d *Destination) rewriteICMPv6Error(outerSource netip.Addr, icmpHdr header.ICMPv6) (netip.Addr, bool) {
+	inner := icmpHdr.Payload()
+	if len(inner) < header.IPv6MinimumSize+header.ICMPv6MinimumSize {
+		return netip.Addr{}, false
 	}
-	if len(d.requests) >= requestsLimit {
-		d.removeRequestAt(d.requestHead)
+	innerIPHdr := header.IPv6(inner)
+	if innerIPHdr.TransportProtocol() != header.ICMPv6ProtocolNumber {
+		return netip.Addr{}, false
 	}
-	var requestIndex int
-	if d.requestFree >= 0 {
-		requestIndex = d.requestFree
-		d.requestFree = d.requestSlots[requestIndex].next
-		d.requestSlots[requestIndex] = trackedPingRequest{
-			request:   request,
-			createdAt: now,
-			previous:  d.requestTail,
-			next:      -1,
-		}
-	} else {
-		requestIndex = len(d.requestSlots)
-		d.requestSlots = append(d.requestSlots, trackedPingRequest{
-			request:   request,
-			createdAt: now,
-			previous:  d.requestTail,
-			next:      -1,
-		})
+	innerICMP := header.ICMPv6(inner[header.IPv6MinimumSize:])
+	if innerICMP.Type() != header.ICMPv6EchoRequest {
+		return netip.Addr{}, false
 	}
-	if d.requestTail >= 0 {
-		d.requestSlots[d.requestTail].next = requestIndex
-	} else {
-		d.requestHead = requestIndex
-	}
-	d.requestTail = requestIndex
-	d.requests[request] = requestIndex
-}
-
-func (d *Destination) pruneRequests(now time.Time) {
-	for d.requestHead >= 0 && now.Sub(d.requestSlots[d.requestHead].createdAt) > d.timeout {
-		d.removeRequestAt(d.requestHead)
-	}
-}
-
-func (d *Destination) removeRequest(request pingRequest) bool {
-	requestIndex, loaded := d.requests[request]
+	clientSource, originalIdent, loaded := d.requests.take(requestKey{
+		destination:    innerIPHdr.DestinationAddr(),
+		wireIdentifier: innerICMP.Ident(),
+		sequence:       innerICMP.Sequence(),
+	})
 	if !loaded {
-		return false
+		return netip.Addr{}, false
 	}
-	d.removeRequestAt(requestIndex)
-	return true
-}
-
-func (d *Destination) removeRequestAt(requestIndex int) {
-	trackedRequest := &d.requestSlots[requestIndex]
-	if trackedRequest.previous >= 0 {
-		d.requestSlots[trackedRequest.previous].next = trackedRequest.next
-	} else {
-		d.requestHead = trackedRequest.next
-	}
-	if trackedRequest.next >= 0 {
-		d.requestSlots[trackedRequest.next].previous = trackedRequest.previous
-	} else {
-		d.requestTail = trackedRequest.previous
-	}
-	delete(d.requests, trackedRequest.request)
-	trackedRequest.request = pingRequest{}
-	trackedRequest.createdAt = time.Time{}
-	trackedRequest.previous = -1
-	trackedRequest.next = d.requestFree
-	d.requestFree = requestIndex
+	oldInnerSource := innerIPHdr.SourceAddress()
+	newInnerSource := tcpip.AddrFrom16(clientSource.As16())
+	innerICMP.SetIdentWithChecksumUpdate(originalIdent)
+	innerICMP.UpdateChecksumPseudoHeaderAddress(oldInnerSource, newInnerSource)
+	innerIPHdr.SetSourceAddress(newInnerSource)
+	icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header: icmpHdr,
+		Src:    outerSource.AsSlice(),
+		Dst:    clientSource.AsSlice(),
+	}))
+	d.logger.TraceContext(d.ctx, "read ICMPv6 error type ", int(icmpHdr.Type()), " from ", outerSource, " seq ", innerICMP.Sequence())
+	return clientSource, true
 }
 
 func (d *Destination) Close() error {

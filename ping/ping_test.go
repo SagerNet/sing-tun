@@ -104,11 +104,6 @@ func testPingIPv4ReadIP(t *testing.T, privileged bool, addr string) {
 	response := buf.NewPacket()
 	err = conn.ReadIP(response)
 	require.NoError(t, err)
-	if runtime.GOOS == "linux" && privileged {
-		response.Reset()
-		err = conn.ReadIP(response)
-		require.NoError(t, err)
-	}
 	ipHdr := header.IPv4(response.Bytes())
 	require.NotZero(t, ipHdr.TTL())
 	icmpHdr := header.ICMPv4(ipHdr.Payload())
@@ -137,12 +132,6 @@ func testPingIPv4ReadICMP(t *testing.T, privileged bool, addr string) {
 	err = conn.ReadICMP(response)
 	require.NoError(t, err)
 
-	if runtime.GOOS == "linux" && privileged {
-		response.Reset()
-		err = conn.ReadICMP(response)
-		require.NoError(t, err)
-	}
-
 	icmpHdr := header.ICMPv4(response.Bytes())
 	require.Equal(t, header.ICMPv4EchoReply, icmpHdr.Type())
 	require.Equal(t, request.Ident(), icmpHdr.Ident())
@@ -168,7 +157,7 @@ func testPingIPv6ReadIP(t *testing.T, privileged bool, addr string) {
 	response := buf.NewPacket()
 	err = conn.ReadIP(response)
 	require.NoError(t, err)
-	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" && privileged {
+	if runtime.GOOS == "darwin" {
 		response.Reset()
 		err = conn.ReadIP(response)
 		require.NoError(t, err)
@@ -199,7 +188,7 @@ func testPingIPv6ReadICMP(t *testing.T, privileged bool, addr string) {
 	response := buf.NewPacket()
 	err = conn.ReadICMP(response)
 	require.NoError(t, err)
-	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" && privileged {
+	if runtime.GOOS == "darwin" {
 		response.Reset()
 		err = conn.ReadICMP(response)
 		require.NoError(t, err)
