@@ -48,7 +48,7 @@ func discoverAndroidVPNServiceTables(ruleList []netlink.Rule, tunInterfaceName s
 
 func (r *autoRedirect) discoverAndroidVPNServiceRules() ([]*netlink.Rule, error) {
 	priority := r.androidVPNServiceRulePriority()
-	mask := int(r.effectiveMarkMask())
+	mask := int(int32(r.androidMarkMask))
 	tunLink, err := netlink.LinkByName(r.tunOptions.Name)
 	if err != nil {
 		return nil, E.Cause(err, "find tun interface")
