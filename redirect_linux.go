@@ -68,6 +68,11 @@ type autoRedirect struct {
 	androidIngressDiscardValues  map[netip.Addr][8]byte
 	dockerFirewallMonitor        *nftables.Monitor
 	dockerFirewallDone           chan struct{}
+	outputMarkMask               uint32
+	androidMarkMask              uint32
+	ctMarkMask                   uint32
+	tunFlowMark                  uint32
+	tproxyMark                   uint32
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
@@ -89,25 +94,31 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
 	}
 	for _, mark := range []struct {
-		field        *uint32
-		defaultValue uint32
+		field               *uint32
+		defaultValue        uint32
+		androidDefaultValue uint32
 	}{
-		{&r.tunOptions.AutoRedirectInputMark, DefaultAutoRedirectInputMark},
-		{&r.tunOptions.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark},
-		{&r.tunOptions.AutoRedirectResetMark, DefaultAutoRedirectResetMark},
-		{&r.tunOptions.AutoRedirectTProxyMark, DefaultAutoRedirectTProxyMark},
+		{&r.tunOptions.AutoRedirectInputMark, DefaultAutoRedirectInputMark, DefaultAutoRedirectInputMarkAndroid},
+		{&r.tunOptions.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark, DefaultAutoRedirectOutputMarkAndroid},
+		{&r.tunOptions.AutoRedirectResetMark, DefaultAutoRedirectResetMark, DefaultAutoRedirectResetMarkAndroid},
 	} {
-		value := effectiveMark(*mark.field, mark.defaultValue)
+		value := effectiveMark(*mark.field, mark.defaultValue, mark.androidDefaultValue)
 		if *mark.field != 0 && *mark.field != value {
 			r.logger.Warn("configured mark ", iptablesHex(*mark.field), " overlaps the fwmark bits reserved by Android and is replaced by ", iptablesHex(value))
 		}
 		*mark.field = value
 	}
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.tunOptions.AutoRedirectOutputMark
+	resetMark := r.tunOptions.AutoRedirectResetMark
+	if inputMark == outputMark || inputMark == resetMark || outputMark == resetMark {
+		return nil, E.New("auto_redirect marks must be distinct")
+	}
+	r.configureMarks(false)
 	err := r.initializeBackend()
 	if err != nil {
 		return nil, err
 	}
-	r.tunOptions.AutoRedirectInputMarkMask = r.packetMarkMask(r.tunOptions.AutoRedirectInputMark)
 	return r, nil
 }
 
@@ -116,6 +127,7 @@ func (r *autoRedirect) Start() error {
 	if err != nil {
 		return err
 	}
+	r.configureMarks(r.tproxyEnabled())
 	err = r.startNFQueue()
 	if err != nil {
 		_ = r.Close()
@@ -339,10 +351,6 @@ func (r *autoRedirect) startRedirectServer() error {
 const tcpOptionMultipathTCP = 30
 
 func (r *autoRedirect) startNFQueue() error {
-	var tproxyMark uint32
-	if r.tproxyEnabled() {
-		tproxyMark = r.tunOptions.AutoRedirectTProxyMark
-	}
 	handler := &nfqueueHandler{
 		handler:    r.handler,
 		logger:     r.logger,
@@ -350,7 +358,7 @@ func (r *autoRedirect) startNFQueue() error {
 		inputMark:  r.tunOptions.AutoRedirectInputMark,
 		outputMark: r.tunOptions.AutoRedirectOutputMark,
 		resetMark:  r.tunOptions.AutoRedirectResetMark,
-		tproxyMark: tproxyMark,
+		tproxyMark: r.tproxyMark,
 		markMask:   r.packetMarkMask,
 		// A queue verdict leaves the whole iptables mangle hook, while nftables base chains
 		// continue on NF_ACCEPT.
@@ -479,25 +487,97 @@ const (
 	androidNetIDMask                 = 0xFFFF
 )
 
-func (r *autoRedirect) effectiveMarkMask() uint32 {
-	return r.tunOptions.AutoRedirectInputMark | r.tunOptions.AutoRedirectOutputMark | r.tunOptions.AutoRedirectResetMark | r.tunOptions.AutoRedirectTProxyMark
+func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
+	}
+	return mask
+}
+
+func (r *autoRedirect) configureMarks(enableTProxy bool) {
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.tunOptions.AutoRedirectOutputMark
+	resetMark := r.tunOptions.AutoRedirectResetMark
+	ctMarkMask := inputMark | outputMark
+	tunFlowMark := ctMarkMask
+	if tunFlowMark == inputMark {
+		tunFlowMark = ctMarkMask &^ outputMark
+	} else if tunFlowMark == outputMark {
+		tunFlowMark = ctMarkMask &^ inputMark
+	}
+	var tproxyMark uint32
+	if runtime.GOOS == "android" {
+		androidMarkMask := inputMark | outputMark | resetMark
+		if enableTProxy {
+			freeBits := ^uint32(androidReservedMarkMask)
+			for bit := uint32(1); bit != 0; bit <<= 1 {
+				if freeBits&bit != 0 && androidMarkMask&bit == 0 {
+					tproxyMark = bit
+					break
+				}
+			}
+			if tproxyMark == 0 {
+				for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
+					if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
+						tproxyMark = candidate
+						break
+					}
+				}
+			}
+			androidMarkMask |= tproxyMark
+			ctMarkMask |= tproxyMark
+		}
+		r.androidMarkMask = androidMarkMask
+	} else {
+		outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
+		if enableTProxy {
+			valid := func(candidate uint32) bool {
+				return candidate != 0 &&
+					candidate != inputMark &&
+					candidate != outputMark &&
+					candidate != resetMark &&
+					candidate != tunFlowMark &&
+					candidate&outputMarkMask != outputMark
+			}
+			for bit := uint32(1); bit != 0 && tproxyMark == 0; bit <<= 1 {
+				if ctMarkMask&bit == 0 {
+					continue
+				}
+				if valid(bit) {
+					tproxyMark = bit
+				} else if valid(ctMarkMask &^ bit) {
+					tproxyMark = ctMarkMask &^ bit
+				}
+			}
+			if tproxyMark == 0 {
+				for bit := uint32(1); bit != 0; bit <<= 1 {
+					if ctMarkMask&bit == 0 && valid(bit) {
+						tproxyMark = bit
+						ctMarkMask |= bit
+						break
+					}
+				}
+			}
+		}
+		r.outputMarkMask = outputMarkMask
+	}
+	r.ctMarkMask = ctMarkMask
+	r.tunFlowMark = tunFlowMark
+	r.tproxyMark = tproxyMark
 }
 
 func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
-	if (r.useNFTables || runtime.GOOS != "android") && (mark == r.tunOptions.AutoRedirectInputMark || mark == r.tunOptions.AutoRedirectResetMark) {
-		return math.MaxUint32
+	if runtime.GOOS == "android" {
+		return r.androidMarkMask
 	}
-	return r.effectiveMarkMask()
-}
-
-func (r *autoRedirect) tunFlowMark() uint32 {
-	options := r.tunOptions
-	for _, mark := range []uint32{r.effectiveMarkMask(), options.AutoRedirectResetMark} {
-		if mark != options.AutoRedirectInputMark && mark != options.AutoRedirectOutputMark && mark != options.AutoRedirectTProxyMark {
-			return mark
-		}
+	if mark == r.tunOptions.AutoRedirectOutputMark {
+		return r.outputMarkMask
 	}
-	return options.AutoRedirectInputMark
+	return math.MaxUint32
 }
 
 func (r *autoRedirect) effectiveNFQueue() uint16 {
