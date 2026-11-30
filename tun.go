@@ -115,6 +115,8 @@ type Options struct {
 	// No work for TCP, do not use.
 	_TXChecksumOffload bool
 
+	autoRedirectIPTablesDNS bool
+
 	// For library usages.
 	EXP_DisableDNSHijack      bool
 	EXP_ExternalConfiguration bool
