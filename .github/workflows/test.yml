@@ -45,6 +45,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y iproute2
+      - name: Disable Windows firewall
+        if: runner.os == 'Windows'
+        run: netsh advfirewall set allprofiles state off
       - name: Test
         env:
           TEST_FLAGS: ${{ runner.os != 'Windows' && '-exec sudo' || '' }}
