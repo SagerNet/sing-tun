@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"os"
@@ -87,15 +88,29 @@ func (m *networkUpdateMonitor) loopUpdate1(routeSocketFile *os.File) {
 		return
 	}
 	buffer.Truncate(n)
-	messages, err := route.ParseRIB(route.RIBTypeRoute, buffer.Bytes())
+	data := buffer.Bytes()
+	messages, err := route.ParseRIB(route.RIBTypeRoute, data)
 	if err != nil {
 		return
 	}
 	for _, message := range messages {
-		if _, isRouteMessage := message.(*route.RouteMessage); isRouteMessage {
+		switch message.(type) {
+		case *route.RouteMessage, *route.InterfaceMessage, *route.InterfaceAddrMessage:
 			m.emit()
 			return
 		}
+	}
+	// xnu's rt_ifmsg leaves ifm_addrs empty on RTM_IFINFO, which x/net/route skips as nil.
+	for len(data) >= 4 {
+		length := int(binary.NativeEndian.Uint16(data[:2]))
+		if length == 0 || len(data) < length {
+			break
+		}
+		if data[2] == unix.RTM_VERSION && (data[3] == unix.RTM_IFINFO || data[3] == unix.RTM_IFINFO2) {
+			m.emit()
+			return
+		}
+		data = data[length:]
 	}
 }
 
@@ -170,7 +185,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 		return E.Cause(err, "find updated interface: ", defaultInterface.Name)
 	}
 	oldInterface := m.defaultInterface.Swap(newInterface)
-	if !defaultInterfaceChanged(oldInterface, newInterface) {
+	if !InterfaceChanged(oldInterface, newInterface) {
 		return nil
 	}
 	m.emit(newInterface, 0)

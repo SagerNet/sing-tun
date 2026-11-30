@@ -42,7 +42,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 		return E.Cause(err, "find updated interface: ", link.Attrs().Name)
 	}
 	oldInterface := m.defaultInterface.Swap(newInterface)
-	if !defaultInterfaceChanged(oldInterface, newInterface) {
+	if !InterfaceChanged(oldInterface, newInterface) {
 		return nil
 	}
 	m.emit(newInterface, 0)

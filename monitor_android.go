@@ -56,7 +56,7 @@ func (m *defaultInterfaceMonitor) checkUpdate() error {
 		return E.Cause(err, "find updated interface: ", link.Attrs().Name)
 	}
 	oldInterface := m.defaultInterface.Swap(newInterface)
-	if !defaultInterfaceChanged(oldInterface, newInterface) && oldVPNEnabled == m.androidVPNEnabled.Load() {
+	if !InterfaceChanged(oldInterface, newInterface) && oldVPNEnabled == m.androidVPNEnabled.Load() {
 		return nil
 	}
 	var flags int
