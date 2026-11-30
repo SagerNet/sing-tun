@@ -333,19 +333,21 @@ func (r *autoRedirect) iptablesAddOwnIngressReturn(builder *iptablesBuilder) {
 
 func (r *autoRedirect) iptablesAddExcludeRules(builder *iptablesBuilder, hook iptablesHook, kind iptablesChainKind, dnsHijack bool) {
 	options := r.tunOptions
-	mask := r.effectiveMarkMask()
-	outputMark := iptablesMark(r.tunOptions.AutoRedirectOutputMark, mask)
+	outputPacketMark := iptablesMark(options.AutoRedirectOutputMark, r.packetMarkMask(options.AutoRedirectOutputMark))
+	outputConnMark := iptablesMark(options.AutoRedirectOutputMark, r.ctMarkMask)
+	inputConnMark := iptablesMark(options.AutoRedirectInputMark, r.ctMarkMask)
+	tunFlowConnMark := iptablesMark(r.tunFlowMark, r.ctMarkMask)
 	if hook == iptablesHookOutput && kind != iptablesKindFilter {
-		builder.add("-m", "mark", "--mark", outputMark, "-j", "RETURN")
+		builder.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
 		if kind == iptablesKindRoute {
-			builder.add("-m", "connmark", "--mark", outputMark, "-j", "RETURN")
-			builder.add("-m", "conntrack", "--ctdir", "REPLY", "-m", "connmark", "!", "--mark", iptablesMark(r.tunFlowMark(), mask), "-j", "RETURN")
+			builder.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
+			builder.add("-m", "conntrack", "--ctdir", "REPLY", "-m", "connmark", "!", "--mark", tunFlowConnMark, "-j", "RETURN")
 		}
 	}
 	if kind == iptablesKindNAT {
-		builder.add("-m", "connmark", "--mark", outputMark, "-j", "RETURN")
-		builder.add("-p", "tcp", "-m", "connmark", "--mark", iptablesMark(options.AutoRedirectInputMark, mask), "-j", "RETURN")
-		builder.add("-p", "tcp", "-m", "connmark", "--mark", iptablesMark(r.tunFlowMark(), mask), "-j", "RETURN")
+		builder.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
+		builder.add("-p", "tcp", "-m", "connmark", "--mark", inputConnMark, "-j", "RETURN")
+		builder.add("-p", "tcp", "-m", "connmark", "--mark", tunFlowConnMark, "-j", "RETURN")
 	}
 	if hook == iptablesHookPrerouting {
 		r.iptablesAddOwnIngressReturn(builder)
@@ -392,13 +394,12 @@ func (r *autoRedirect) iptablesAddExcludeRules(builder *iptablesBuilder, hook ip
 
 func (r *autoRedirect) iptablesAddPreMatchRules(builder *iptablesBuilder, hook iptablesHook, dnsHijack bool) {
 	options := r.tunOptions
-	mask := r.effectiveMarkMask()
-	maskValue := iptablesHex(mask)
-	inputMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, mask)
-	inputPacketMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark))
-	outputMark := iptablesMark(r.tunOptions.AutoRedirectOutputMark, mask)
-	resetMark := iptablesMark(r.tunOptions.AutoRedirectResetMark, r.packetMarkMask(r.tunOptions.AutoRedirectResetMark))
-	tunFlowMark := iptablesMark(r.tunFlowMark(), mask)
+	inputPacketMark := iptablesMark(options.AutoRedirectInputMark, r.packetMarkMask(options.AutoRedirectInputMark))
+	outputPacketMark := iptablesMark(options.AutoRedirectOutputMark, r.packetMarkMask(options.AutoRedirectOutputMark))
+	resetPacketMark := iptablesMark(options.AutoRedirectResetMark, r.packetMarkMask(options.AutoRedirectResetMark))
+	inputConnMark := iptablesMark(options.AutoRedirectInputMark, r.ctMarkMask)
+	outputConnMark := iptablesMark(options.AutoRedirectOutputMark, r.ctMarkMask)
+	tunFlowConnMark := iptablesMark(r.tunFlowMark, r.ctMarkMask)
 	if hook == iptablesHookOutput {
 		if r.androidVPNService {
 			builder.add("!", "-o", options.Name, "-j", "RETURN")
@@ -407,28 +408,29 @@ func (r *autoRedirect) iptablesAddPreMatchRules(builder *iptablesBuilder, hook i
 		if builder.family.isIPv6 {
 			icmpProtocol = "icmpv6"
 		}
-		builder.add("!", "-p", icmpProtocol, "-m", "conntrack", "--ctdir", "REPLY", "-m", "connmark", "--mark", tunFlowMark, "-j", "MARK", "--set-xmark", inputPacketMark)
+		builder.add("!", "-p", icmpProtocol, "-m", "conntrack", "--ctdir", "REPLY", "-m", "connmark", "--mark", tunFlowConnMark, "-j", "MARK", "--set-xmark", inputPacketMark)
 	} else {
 		builder.add("-i", "lo", "-j", "RETURN")
-		builder.add("-i", options.Name, "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "CONNMARK", "--set-xmark", tunFlowMark)
+		builder.add("-i", options.Name, "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "CONNMARK", "--set-xmark", tunFlowConnMark)
 		r.iptablesAddOwnIngressReturn(builder)
 	}
 	builder.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
 	if builder.family.tproxy {
-		tproxyMark := iptablesMark(r.tunOptions.AutoRedirectTProxyMark, mask)
-		builder.add("-m", "connmark", "--mark", tproxyMark, "-j", "RETURN")
-		builder.add("-m", "mark", "--mark", tproxyMark, "-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
-		builder.add("-m", "mark", "--mark", tproxyMark, "-j", "RETURN")
+		tproxyPacketMark := iptablesMark(r.tproxyMark, r.packetMarkMask(r.tproxyMark))
+		tproxyConnMark := iptablesMark(r.tproxyMark, r.ctMarkMask)
+		builder.add("-m", "connmark", "--mark", tproxyConnMark, "-j", "RETURN")
+		builder.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "CONNMARK", "--set-xmark", tproxyConnMark)
+		builder.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "RETURN")
 	}
-	builder.add("-m", "mark", "--mark", outputMark, "-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
-	builder.add("-m", "mark", "--mark", outputMark, "-j", "RETURN")
-	builder.add("-m", "connmark", "--mark", outputMark, "-j", "CONNMARK", "--restore-mark", "--nfmask", maskValue, "--ctmask", maskValue)
-	builder.add("-m", "connmark", "--mark", outputMark, "-j", "RETURN")
-	builder.add("-m", "mark", "--mark", inputPacketMark, "-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
+	builder.add("-m", "mark", "--mark", outputPacketMark, "-j", "CONNMARK", "--set-xmark", outputConnMark)
+	builder.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
+	builder.add("-m", "connmark", "--mark", outputConnMark, "-j", "MARK", "--set-xmark", outputPacketMark)
+	builder.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
+	builder.add("-m", "mark", "--mark", inputPacketMark, "-j", "CONNMARK", "--set-xmark", inputConnMark)
 	builder.add("-m", "mark", "--mark", inputPacketMark, "-j", "RETURN")
-	builder.add("-m", "connmark", "--mark", inputMark, "-j", "MARK", "--set-xmark", inputPacketMark)
-	builder.add("-m", "connmark", "--mark", inputMark, "-j", "RETURN")
-	builder.add("-p", "tcp", "-m", "mark", "--mark", resetMark, "-j", "RETURN")
+	builder.add("-m", "connmark", "--mark", inputConnMark, "-j", "MARK", "--set-xmark", inputPacketMark)
+	builder.add("-m", "connmark", "--mark", inputConnMark, "-j", "RETURN")
+	builder.add("-p", "tcp", "-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 	builder.add("-p", "tcp", "-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 	r.iptablesAddExcludeRules(builder, hook, iptablesKindFilter, dnsHijack)
 	queue := []string{"-j", "NFQUEUE", "--queue-num", strconv.Itoa(int(r.effectiveNFQueue())), "--queue-bypass"}
@@ -442,10 +444,11 @@ func (r *autoRedirect) iptablesAddPreMatchRules(builder *iptablesBuilder, hook i
 }
 
 func (r *autoRedirect) iptablesAddMarkRules(builder *iptablesBuilder) {
-	mask := r.effectiveMarkMask()
-	maskValue := iptablesHex(mask)
-	builder.add("-j", "MARK", "--set-xmark", iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark)))
-	builder.add("-m", "connmark", "!", "--mark", iptablesMark(r.tunFlowMark(), mask), "-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
+	inputPacketMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark))
+	inputConnMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.ctMarkMask)
+	tunFlowConnMark := iptablesMark(r.tunFlowMark, r.ctMarkMask)
+	builder.add("-j", "MARK", "--set-xmark", inputPacketMark)
+	builder.add("-m", "connmark", "!", "--mark", tunFlowConnMark, "-j", "CONNMARK", "--set-xmark", inputConnMark)
 }
 
 func (r *autoRedirect) iptablesAddLoopbackReroute(builder *iptablesBuilder, hook iptablesHook) {
@@ -453,13 +456,13 @@ func (r *autoRedirect) iptablesAddLoopbackReroute(builder *iptablesBuilder, hook
 	if builder.family.isIPv6 {
 		loopbackAddresses = r.tunOptions.Inet6LoopbackAddress
 	}
-	maskValue := iptablesHex(r.effectiveMarkMask())
-	inputMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark))
+	inputPacketMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark))
+	inputConnMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.ctMarkMask)
 	for _, address := range loopbackAddresses {
-		builder.add("-p", "tcp", "-d", address.String(), "-m", "mark", "!", "--mark", inputMark, "-j", "MARK", "--set-xmark", inputMark)
+		builder.add("-p", "tcp", "-d", address.String(), "-m", "mark", "!", "--mark", inputPacketMark, "-j", "MARK", "--set-xmark", inputPacketMark)
 		if hook == iptablesHookOutput {
-			builder.add("-p", "tcp", "-d", address.String(), "-m", "mark", "--mark", inputMark,
-				"-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
+			builder.add("-p", "tcp", "-d", address.String(), "-m", "mark", "--mark", inputPacketMark,
+				"-j", "CONNMARK", "--set-xmark", inputConnMark)
 		}
 	}
 }
@@ -490,14 +493,14 @@ func (r *autoRedirect) setupIPTables() error {
 
 func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	options := r.tunOptions
-	mask := r.effectiveMarkMask()
-	maskValue := iptablesHex(mask)
-	inputMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, mask)
-	inputPacketMark := iptablesMark(r.tunOptions.AutoRedirectInputMark, r.packetMarkMask(r.tunOptions.AutoRedirectInputMark))
-	outputMark := iptablesMark(r.tunOptions.AutoRedirectOutputMark, mask)
-	resetMark := iptablesMark(r.tunOptions.AutoRedirectResetMark, r.packetMarkMask(r.tunOptions.AutoRedirectResetMark))
-	tproxyMark := iptablesMark(r.tunOptions.AutoRedirectTProxyMark, mask)
-	tunFlowMark := iptablesMark(r.tunFlowMark(), mask)
+	inputPacketMark := iptablesMark(options.AutoRedirectInputMark, r.packetMarkMask(options.AutoRedirectInputMark))
+	outputPacketMark := iptablesMark(options.AutoRedirectOutputMark, r.packetMarkMask(options.AutoRedirectOutputMark))
+	resetPacketMark := iptablesMark(options.AutoRedirectResetMark, r.packetMarkMask(options.AutoRedirectResetMark))
+	tproxyPacketMark := iptablesMark(r.tproxyMark, r.packetMarkMask(r.tproxyMark))
+	inputConnMark := iptablesMark(options.AutoRedirectInputMark, r.ctMarkMask)
+	outputConnMark := iptablesMark(options.AutoRedirectOutputMark, r.ctMarkMask)
+	tproxyConnMark := iptablesMark(r.tproxyMark, r.ctMarkMask)
+	tunFlowConnMark := iptablesMark(r.tunFlowMark, r.ctMarkMask)
 	loopbackAddresses := options.Inet4LoopbackAddress
 	if family.isIPv6 {
 		loopbackAddresses = options.Inet6LoopbackAddress
@@ -561,7 +564,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		outputMarkChain := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-output-mark")
 		outputMarkChain.addVPNServiceGate()
 		if family.isIPv6 && !family.tproxy {
-			outputMarkChain.add("-p", "tcp", "-m", "mark", "--mark", resetMark, "-j", "RETURN")
+			outputMarkChain.add("-p", "tcp", "-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		}
 		r.iptablesAddExcludeRules(outputMarkChain, iptablesHookOutput, iptablesKindRoute, dnsHijack)
 		r.iptablesAddMarkRules(outputMarkChain)
@@ -575,21 +578,21 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	preroutingMarkChain := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-mark")
 	r.iptablesAddOwnIngressReturn(preroutingMarkChain)
 	if family.isIPv6 && !family.tproxy {
-		preroutingMarkChain.add("-p", "tcp", "-m", "mark", "--mark", resetMark, "-j", "RETURN")
+		preroutingMarkChain.add("-p", "tcp", "-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 	}
-	preroutingMarkChain.add("-m", "connmark", "--mark", inputMark, "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "MARK", "--set-xmark", inputPacketMark)
-	preroutingMarkChain.add("-m", "connmark", "--mark", tunFlowMark, "-m", "conntrack", "--ctdir", "REPLY", "-j", "MARK", "--set-xmark", inputPacketMark)
-	preroutingMarkChain.add("-m", "connmark", "--mark", inputMark, "-j", "RETURN")
-	preroutingMarkChain.add("-m", "connmark", "--mark", tunFlowMark, "-j", "RETURN")
-	preroutingMarkChain.add("-m", "connmark", "--mark", outputMark, "-j", "MARK", "--set-xmark", outputMark)
-	preroutingMarkChain.add("-m", "connmark", "--mark", outputMark, "-j", "RETURN")
+	preroutingMarkChain.add("-m", "connmark", "--mark", inputConnMark, "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "MARK", "--set-xmark", inputPacketMark)
+	preroutingMarkChain.add("-m", "connmark", "--mark", tunFlowConnMark, "-m", "conntrack", "--ctdir", "REPLY", "-j", "MARK", "--set-xmark", inputPacketMark)
+	preroutingMarkChain.add("-m", "connmark", "--mark", inputConnMark, "-j", "RETURN")
+	preroutingMarkChain.add("-m", "connmark", "--mark", tunFlowConnMark, "-j", "RETURN")
+	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "MARK", "--set-xmark", outputPacketMark)
+	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
 	include := preroutingMarkChain.branch("include")
 	r.iptablesAddExcludeRules(include, iptablesHookPrerouting, iptablesKindRoute, dnsHijack)
 	r.iptablesAddMarkRules(include)
 	preroutingMarkChain.absorb(include)
 	preroutingMarkChain.add("-m", "mark", "--mark", inputPacketMark, "-j", "RETURN")
-	preroutingMarkChain.add("-j", "MARK", "--set-xmark", outputMark)
-	preroutingMarkChain.add("-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
+	preroutingMarkChain.add("-j", "MARK", "--set-xmark", outputPacketMark)
+	preroutingMarkChain.add("-j", "CONNMARK", "--set-xmark", outputConnMark)
 	if preroutingMarkChain.err != nil {
 		return preroutingMarkChain.err
 	}
@@ -603,19 +606,19 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		// into the tun.
 		preroutingLocal := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-local")
 		r.iptablesAddOwnIngressReturn(preroutingLocal)
-		preroutingLocal.add("-m", "connmark", "!", "--mark", iptablesMark(0, mask), "-j", "RETURN")
-		preroutingLocal.add("-j", "MARK", "--set-xmark", outputMark)
+		preroutingLocal.add("-m", "connmark", "!", "--mark", iptablesMark(0, r.ctMarkMask), "-j", "RETURN")
+		preroutingLocal.add("-j", "MARK", "--set-xmark", outputPacketMark)
 		localInclude := preroutingLocal.branch("include")
 		r.iptablesAddExcludeRules(localInclude, iptablesHookPrerouting, iptablesKindRoute, dnsHijack)
-		localInclude.add("-j", "MARK", "--set-xmark", iptablesMark(0, mask))
+		localInclude.add("-j", "MARK", "--set-xmark", iptablesMark(0, r.androidMarkMask))
 		preroutingLocal.absorb(localInclude)
-		preroutingLocal.add("-m", "mark", "--mark", outputMark, "-j", "CONNMARK", "--save-mark", "--nfmask", maskValue, "--ctmask", maskValue)
+		preroutingLocal.add("-m", "mark", "--mark", outputPacketMark, "-j", "CONNMARK", "--set-xmark", outputConnMark)
 		if preroutingLocal.err != nil {
 			return preroutingLocal.err
 		}
 		inserts = append(inserts, iptablesInsert{
 			iptablesTableMangle, "PREROUTING",
-			[]string{"-p", "tcp", "-m", "mark", "--mark", iptablesMark(0, mask), "-j", preroutingLocal.name},
+			[]string{"-p", "tcp", "-m", "mark", "--mark", iptablesMark(0, r.androidMarkMask), "-j", preroutingLocal.name},
 		})
 	}
 
@@ -631,7 +634,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 			inserts = append(inserts, iptablesInsert{iptablesTableNAT, "OUTPUT", []string{"-j", outputNAT.name}})
 		}
 		preroutingNAT := r.iptablesChain(family, iptablesTableNAT, r.tableName+"-prerouting")
-		preroutingNAT.add("-p", "tcp", "-m", "mark", "--mark", resetMark, "-j", "RETURN")
+		preroutingNAT.add("-p", "tcp", "-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		r.iptablesAddExcludeRules(preroutingNAT, iptablesHookPrerouting, iptablesKindNAT, dnsHijack)
 		preroutingNAT.addRedirect()
 		r.iptablesAddMarkRules(preroutingNAT)
@@ -645,7 +648,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		if r.androidVPNService {
 			postroutingNAT := r.iptablesChain(family, iptablesTableNAT, r.tableName+"-postrouting")
 			for _, prefix := range options.Inet4Address {
-				postroutingNAT.add("-s", prefix.Masked().String(), "!", "-o", options.Name, "-m", "connmark", "--mark", outputMark, "-j", "MASQUERADE")
+				postroutingNAT.add("-s", prefix.Masked().String(), "!", "-o", options.Name, "-m", "connmark", "--mark", outputConnMark, "-j", "MASQUERADE")
 			}
 			if postroutingNAT.err != nil {
 				return postroutingNAT.err
@@ -653,7 +656,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 			inserts = append(inserts, iptablesInsert{iptablesTableNAT, "POSTROUTING", []string{"-j", postroutingNAT.name}})
 			postroutingMangle := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-postrouting")
 			for _, prefix := range options.Inet4Address {
-				postroutingMangle.add("-s", prefix.Masked().String(), "!", "-o", options.Name, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-m", "connmark", "--mark", outputMark, "-j", "TCPMSS", "--clamp-mss-to-pmtu")
+				postroutingMangle.add("-s", prefix.Masked().String(), "!", "-o", options.Name, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-m", "connmark", "--mark", outputConnMark, "-j", "TCPMSS", "--clamp-mss-to-pmtu")
 			}
 			if postroutingMangle.err != nil {
 				return postroutingMangle.err
@@ -668,7 +671,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		// into the tun instead of delivering them over loopback.
 		outputProtect := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-output-protect")
 		if family.isIPv6 {
-			outputProtect.add("-m", "connmark", "--mark", tproxyMark,
+			outputProtect.add("-m", "connmark", "--mark", tproxyConnMark,
 				"-m", "conntrack", "--ctdir", "REPLY",
 				"-j", "MARK", "--set-xmark", iptablesMark(androidSecureVPNMask, androidSecureVPNMask))
 		} else {
@@ -684,7 +687,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	if family.tproxy {
 		tproxyAction := []string{
 			"-p", "tcp", "-j", "TPROXY",
-			"--on-port", strconv.Itoa(int(r.redirectPort())), "--tproxy-mark", tproxyMark,
+			"--on-port", strconv.Itoa(int(r.redirectPort())), "--tproxy-mark", tproxyPacketMark,
 		}
 		if !r.shouldSkipOutputChain() {
 			outputTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-output-tproxy")
@@ -692,28 +695,28 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 			// Under VpnService the app's own sockets carry the protectedFromVpn bit instead of
 			// the routing mark, so netd routes them past the tun.
 			outputTProxy.addVPNServiceGate()
-			outputTProxy.add("-m", "mark", "--mark", resetMark, "-j", "RETURN")
-			outputTProxy.add("-m", "connmark", "--mark", tproxyMark, "-m", "conntrack", "--ctdir", "ORIGINAL",
-				"-j", "MARK", "--set-xmark", tproxyMark)
-			outputTProxy.add("-m", "mark", "--mark", tproxyMark, "-j", "RETURN")
+			outputTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
+			outputTProxy.add("-m", "connmark", "--mark", tproxyConnMark, "-m", "conntrack", "--ctdir", "ORIGINAL",
+				"-j", "MARK", "--set-xmark", tproxyPacketMark)
+			outputTProxy.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "RETURN")
 			r.iptablesAddExcludeRules(outputTProxy, iptablesHookOutput, iptablesKindNAT, dnsHijack)
-			outputTProxy.add("-j", "MARK", "--set-xmark", tproxyMark)
-			outputTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyMark)
+			outputTProxy.add("-j", "MARK", "--set-xmark", tproxyPacketMark)
+			outputTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
 			if outputTProxy.err != nil {
 				return outputTProxy.err
 			}
 			inserts = append(inserts, iptablesInsert{iptablesTableMangle, "OUTPUT", []string{"-p", "tcp", "-j", outputTProxy.name}})
 		}
 		preroutingTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-tproxy")
-		preroutingTProxy.add(slices.Concat([]string{"-m", "mark", "--mark", tproxyMark}, tproxyAction)...)
-		preroutingTProxy.add("-m", "mark", "--mark", outputMark, "-j", "RETURN")
-		preroutingTProxy.add("-m", "mark", "--mark", resetMark, "-j", "RETURN")
+		preroutingTProxy.add(slices.Concat([]string{"-m", "mark", "--mark", tproxyPacketMark}, tproxyAction)...)
+		preroutingTProxy.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
+		preroutingTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		preroutingTProxy.add(slices.Concat([]string{
-			"-m", "connmark", "--mark", tproxyMark,
+			"-m", "connmark", "--mark", tproxyConnMark,
 			"-m", "conntrack", "--ctdir", "ORIGINAL",
 		}, tproxyAction)...)
 		r.iptablesAddExcludeRules(preroutingTProxy, iptablesHookPrerouting, iptablesKindNAT, dnsHijack)
-		preroutingTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyMark)
+		preroutingTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
 		preroutingTProxy.add(tproxyAction...)
 		if preroutingTProxy.err != nil {
 			return preroutingTProxy.err
@@ -724,7 +727,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	input := r.iptablesChain(family, iptablesTableFilter, r.tableName+"-input")
 	inputReject := []string{"-p", "tcp", "--dport", strconv.Itoa(int(r.redirectPort())), "-m", "conntrack", "!", "--ctstate", "DNAT"}
 	if family.tproxy {
-		inputReject = append(inputReject, "-m", "connmark", "!", "--mark", tproxyMark)
+		inputReject = append(inputReject, "-m", "connmark", "!", "--mark", tproxyConnMark)
 	}
 	input.add(append(inputReject, "-j", "REJECT", "--reject-with", "tcp-reset")...)
 	if input.err != nil {
@@ -733,7 +736,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	inserts = append(inserts, iptablesInsert{iptablesTableFilter, "INPUT", []string{"-j", input.name}})
 
 	reset := r.iptablesChain(family, iptablesTableFilter, r.tableName+"-reset")
-	reset.add("-p", "tcp", "!", "--tcp-flags", "RST", "RST", "-m", "mark", "--mark", resetMark, "-j", "REJECT", "--reject-with", "tcp-reset")
+	reset.add("-p", "tcp", "!", "--tcp-flags", "RST", "RST", "-m", "mark", "--mark", resetPacketMark, "-j", "REJECT", "--reject-with", "tcp-reset")
 	if reset.err != nil {
 		return reset.err
 	}
@@ -749,8 +752,8 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	if runtime.GOOS == "android" {
 		forward := r.iptablesChain(family, iptablesTableFilter, r.tableName+"-forward")
 		forward.add("-o", options.Name, "-m", "mark", "--mark", inputPacketMark, "-j", "ACCEPT")
-		forward.add("-i", options.Name, "-m", "connmark", "--mark", inputMark, "-j", "ACCEPT")
-		forward.add("-i", options.Name, "-m", "connmark", "--mark", tunFlowMark, "-j", "ACCEPT")
+		forward.add("-i", options.Name, "-m", "connmark", "--mark", inputConnMark, "-j", "ACCEPT")
+		forward.add("-i", options.Name, "-m", "connmark", "--mark", tunFlowConnMark, "-j", "ACCEPT")
 		if forward.err != nil {
 			return forward.err
 		}
@@ -803,7 +806,7 @@ func (r *autoRedirect) setupIPTablesUnreachable() error {
 	}
 	for _, chain := range chains {
 		builder := r.iptablesChain(family, iptablesTableFilter, chain.name)
-		builder.add("-m", "mark", "--mark", iptablesMark(r.tunOptions.AutoRedirectOutputMark, r.effectiveMarkMask()), "-j", "RETURN")
+		builder.add("-m", "mark", "--mark", iptablesMark(r.tunOptions.AutoRedirectOutputMark, r.packetMarkMask(r.tunOptions.AutoRedirectOutputMark)), "-j", "RETURN")
 		if runtime.GOOS == "android" {
 			builder.add("-m", "mark", "--mark", iptablesMark(androidSecureVPNMask, androidSecureVPNMask), "-j", "RETURN")
 		}
