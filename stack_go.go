@@ -38,6 +38,7 @@ type Go struct {
 	engines                []*goEngine
 	closed                 atomic.Bool
 	validateChecksum       bool
+	forwardMulticast       bool
 	profile                goProfile
 }
 
@@ -55,6 +56,7 @@ func NewGo(options StackOptions) (*Go, error) {
 		handler:              options.Handler,
 		logger:               options.Logger,
 		broadcastAddr:        BroadcastAddr(options.TunOptions.Inet4Address),
+		forwardMulticast:     options.ForwardMulticast,
 		inet4LoopbackAddress: options.TunOptions.Inet4LoopbackAddress,
 		inet6LoopbackAddress: options.TunOptions.Inet6LoopbackAddress,
 		icmpTimeout:          options.ICMPTimeout,
