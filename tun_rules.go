@@ -104,7 +104,9 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 	return ranges.Merge(uidRanges)
 }
 
-const autoRouteUseSubRanges = runtime.GOOS == "darwin"
+// On Windows, a 0.0.0.0/0 route with metric 0 ties with any other interface whose metric is also 0, and Windows
+// may then pick that interface. Sub-ranges are more specific than any default route, so they win regardless of metrics.
+const autoRouteUseSubRanges = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
 	var routeRanges []netip.Prefix
