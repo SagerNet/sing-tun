@@ -59,9 +59,9 @@ type goDarwinIO struct {
 	blocked             goBlockedWriters
 	receiveBatch        int
 	transmitIovecs      []unix.Iovec
-	droppedEngineFrames goDropCounter
-	droppedBatchFrames  goDropCounter
-	leakedClusters      goDropCounter
+	droppedEngineFrames dropCounter
+	droppedBatchFrames  dropCounter
+	leakedClusters      dropCounter
 	closing             atomic.Bool
 
 	batchHeaders   []byte
@@ -269,7 +269,7 @@ func (o *goDarwinIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	err := o.writePacketLocked(frame)
 	o.transmitAccess.Unlock()
 	if err == errGoTransmitBlocked {
-		o.droppedEngineFrames.record(o.stack.logger, "engine frames")
+		o.droppedEngineFrames.record(o.stack.logger, "go: ", "engine frames")
 		return errGoFrameDropped
 	}
 	return err
@@ -470,7 +470,7 @@ func (o *goDarwinIO) gateReleaseLocked() {
 // interface counter, so the counter baseline is moved to make the estimate read the limit now.
 func (o *goDarwinIO) recordWriteError(errno unix.Errno) {
 	if errno == unix.ENOSPC {
-		o.leakedClusters.record(o.stack.logger, "frames into a full utun input queue, each leaking one kernel mbuf")
+		o.leakedClusters.record(o.stack.logger, "go: ", "frames into a full utun input queue, each leaking one kernel mbuf")
 		if !o.netif {
 			return
 		}
@@ -485,7 +485,7 @@ func (o *goDarwinIO) recordWriteError(errno unix.Errno) {
 		o.gateProbeEnd = 0
 		return
 	}
-	o.droppedBatchFrames.record(o.stack.logger, "batched frames")
+	o.droppedBatchFrames.record(o.stack.logger, "go: ", "batched frames")
 }
 
 func (o *goDarwinIO) gatePoll() {
@@ -692,7 +692,7 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 		room := o.gateRoom(min(len(frames)-index, limit))
 		if room == 0 || o.batchCount > o.batchStart {
 			o.gateBlockLocked()
-			o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
+			o.droppedEngineFrames.record(o.stack.logger, "go: ", "UDP frames")
 			return errGoFrameDropped
 		}
 		frame := &frames[index]
@@ -700,7 +700,7 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 			segments := [2][]byte{frame.header[:frame.length], frame.payload}
 			err := o.writePacketLocked(segments[:])
 			if err == errGoTransmitBlocked {
-				o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
+				o.droppedEngineFrames.record(o.stack.logger, "go: ", "UDP frames")
 				return errGoFrameDropped
 			} else if err != nil {
 				return err
@@ -743,7 +743,7 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 		}
 		if errno == unix.ENOBUFS || errno == unix.EAGAIN {
 			o.gateBlockLocked()
-			o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
+			o.droppedEngineFrames.record(o.stack.logger, "go: ", "UDP frames")
 			return errGoFrameDropped
 		}
 		if errno != 0 {
