@@ -66,6 +66,8 @@ func NewGo(options StackOptions) (*Go, error) {
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
 			InterfaceFinder: options.InterfaceFinder,
+			Logger:          options.Logger,
+			MemoryPressure:  options.MemoryPressure,
 		},
 		memoryPressure: options.MemoryPressure,
 		directory: goFlowDirectory{
@@ -140,6 +142,7 @@ func (s *Go) Start() error {
 				udpNATOptions.MaxSize++
 			}
 			udpNat := NewUDPNat(udpNATOptions)
+			udpNat.queueLimit /= int64(natCount)
 			err = udpNat.Start()
 			if err != nil {
 				udpNat.Close()
