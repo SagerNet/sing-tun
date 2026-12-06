@@ -174,7 +174,7 @@ func (r *autoRedirect) setupAndroidVPNServiceRules() error {
 		}
 		r.androidVPNServiceRules = append(r.androidVPNServiceRules, rule)
 	}
-	return r.removeAndroidIngressDiscardRulesLocked()
+	return E.Errors(r.removeAndroidIngressDiscardRulesLocked(), r.clearAndroidUIDOwnerInterfaceRulesLocked())
 }
 
 func (r *autoRedirect) updateAndroidVPNServiceRules() error {
@@ -224,7 +224,7 @@ func (r *autoRedirect) updateAndroidVPNServiceRules() error {
 		installedRules = append(installedRules, rule)
 	}
 	r.androidVPNServiceRules = installedRules
-	errorList = append(errorList, r.removeAndroidIngressDiscardRulesLocked())
+	errorList = append(errorList, r.removeAndroidIngressDiscardRulesLocked(), r.clearAndroidUIDOwnerInterfaceRulesLocked())
 	return E.Errors(errorList...)
 }
 
@@ -233,6 +233,7 @@ func (r *autoRedirect) cleanupAndroidVPNServiceRules() {
 	defer r.androidVPNServiceRuleAccess.Unlock()
 	r.androidVPNServiceRulesActive = false
 	r.restoreAndroidIngressDiscardRulesLocked()
+	r.restoreAndroidUIDOwnerInterfaceRulesLocked()
 	for _, rule := range r.androidVPNServiceRules {
 		_ = netlink.RuleDel(rule)
 	}
