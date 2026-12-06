@@ -109,8 +109,9 @@ type nfqueueHandler struct {
 }
 
 type nfqueueJudgement struct {
-	packet preMatchPacket
-	queued []queuedPacket
+	packet           preMatchPacket
+	judgeDestination netip.AddrPort
+	queued           []queuedPacket
 }
 
 type queuedPacket struct {
@@ -350,9 +351,12 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		h.setVerdict(queued, nfqueue.NfAccept, 0)
 		return 0
 	}
-	if filter := h.addressFilter.Load(); filter != nil && !filter.allow(packet.destination.Addr()) {
-		h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
-		return 0
+	judgeDestination, hijacked := h.dnsHijackDestination(packet)
+	if !hijacked {
+		if filter := h.addressFilter.Load(); filter != nil && !filter.allow(packet.destination.Addr()) {
+			h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
+			return 0
+		}
 	}
 
 	key := flowKey{protocol: packet.protocol, source: packet.source, destination: packet.destination}
@@ -363,30 +367,34 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		h.judgingAccess.Unlock()
 		return 0
 	}
-	judgement = &nfqueueJudgement{packet: packet, queued: []queuedPacket{queued}}
+	judgement = &nfqueueJudgement{packet: packet, judgeDestination: judgeDestination, queued: []queuedPacket{queued}}
 	h.judging[key] = judgement
 	h.judgingAccess.Unlock()
 	go h.judge(key, judgement)
 	return 0
 }
 
+func (h *nfqueueHandler) dnsHijackDestination(packet preMatchPacket) (netip.AddrPort, bool) {
+	if packet.protocol != uint8(header.TCPProtocolNumber) && packet.protocol != uint8(header.UDPProtocolNumber) || packet.destination.Port() != 53 {
+		return packet.destination, false
+	}
+	sourceAddr := packet.source.Addr().Unmap()
+	dnsServer := h.dnsServer6
+	if sourceAddr.Is4() {
+		dnsServer = h.dnsServer4
+	}
+	if !dnsServer.IsValid() || !isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+		return packet.destination, false
+	}
+	return netip.AddrPortFrom(dnsServer, 53), true
+}
+
 func (h *nfqueueHandler) judge(key flowKey, judgement *nfqueueJudgement) {
 	packet := judgement.packet
-	judgeDestination := packet.destination
-	if (packet.protocol == uint8(header.TCPProtocolNumber) || packet.protocol == uint8(header.UDPProtocolNumber)) && packet.destination.Port() == 53 {
-		sourceAddr := packet.source.Addr().Unmap()
-		if sourceAddr.Is4() {
-			if h.dnsServer4.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
-				judgeDestination = netip.AddrPortFrom(h.dnsServer4, 53)
-			}
-		} else if h.dnsServer6.IsValid() && isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
-			judgeDestination = netip.AddrPortFrom(h.dnsServer6, 53)
-		}
-	}
 	verdict := h.handler.JudgeFlow(
 		packet.protocol,
 		packet.source,
-		judgeDestination,
+		judgement.judgeDestination,
 		packet.firstPacket,
 	)
 	for {
