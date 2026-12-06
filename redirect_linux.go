@@ -45,6 +45,7 @@ type autoRedirect struct {
 	bypassRouteTableIndex        int
 	bypassRouteAccess            sync.Mutex
 	bypassRouteActive            bool
+	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
