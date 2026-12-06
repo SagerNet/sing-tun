@@ -223,7 +223,7 @@ func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresse
 		return it.Addr().Is4()
 	})
 	if chain.dnsHijack {
-		skipPreMatch := !r.hasAddressFilter() && len(r.tunOptions.DNSAddress) == 0
+		skipPreMatch := len(r.tunOptions.DNSAddress) == 0
 		action := func(protocol string) []string {
 			if chain.kind == iptablesKindFilter && skipPreMatch {
 				return []string{"-j", "RETURN"}
