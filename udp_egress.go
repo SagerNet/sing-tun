@@ -280,8 +280,6 @@ func (p *UDPEgressPool) readMember(member *udpEgressMember, doneChan <-chan stru
 		case <-doneChan:
 			buffer.Release()
 			return
-		default:
-			buffer.Release()
 		}
 	}
 }

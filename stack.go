@@ -18,6 +18,14 @@ type Stack interface {
 	Close() error
 }
 
+type MemoryPressure uint8
+
+const (
+	MemoryPressureNone MemoryPressure = iota
+	MemoryPressureWarning
+	MemoryPressureCritical
+)
+
 type StackOptions struct {
 	Context                context.Context
 	Tun                    Tun
@@ -32,6 +40,7 @@ type StackOptions struct {
 	ForwarderBindInterface bool
 	IncludeAllNetworks     bool
 	InterfaceFinder        control.InterfaceFinder
+	MemoryPressure         func() MemoryPressure
 }
 
 func NewStack(

@@ -87,6 +87,8 @@ func NewGVisor(
 			MaxSize:          options.UDPNATMax,
 			InterfaceFinder:  options.InterfaceFinder,
 			ExcludeInterface: []string{options.TunOptions.Name},
+			Logger:           options.Logger,
+			MemoryPressure:   options.MemoryPressure,
 		},
 		broadcastAddr: BroadcastAddr(options.TunOptions.Inet4Address),
 		handler:       options.Handler,

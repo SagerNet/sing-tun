@@ -77,6 +77,7 @@ func (s *redirectServer) Start() error {
 				Timeout:   time.Minute,
 				Mapping:   NATMappingAddressAndPortDependent,
 				Filtering: NATFilteringAddressAndPortDependent,
+				Logger:    s.logger,
 			})
 			err = s.udpNat.Start()
 			if err != nil {
