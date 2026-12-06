@@ -204,6 +204,14 @@ func (r *autoRedirect) reconcileTunFallbackRoutesLocked(addresses routeAddresses
 	}
 	wantIPv4 := r.enableIPv4 && len(r.tunOptions.Inet4RouteAddress) > 0 && addresses.dynamicInclude4
 	wantIPv6 := r.enableIPv6 && len(r.tunOptions.Inet6RouteAddress) > 0 && addresses.dynamicInclude6
+	if r.enableIPv6 && !wantIPv6 && !r.useNFTables && r.tunOptions.DNSModeOrDefault() == DNSModeHijack &&
+		(len(r.tunOptions.Inet6RouteAddress) > 0 || len(r.tunOptions.Inet6RouteExcludeAddress) > 0) {
+		dnsServers, err := r.tunOptions.Inet6DNSAddress()
+		if err != nil {
+			return err
+		}
+		wantIPv6 = len(dnsServers) > 0
+	}
 	if wantIPv4 == r.tunFallbackIPv4Active && wantIPv6 == r.tunFallbackIPv6Active {
 		return nil
 	}
