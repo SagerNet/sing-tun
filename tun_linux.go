@@ -600,6 +600,29 @@ func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
 	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && len(t.options.Inet6RouteAddress) == 0 {
 		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
 	}
+	if t.options.AutoRedirectMarkMode && t.options.DNSModeOrDefault() == DNSModeHijack {
+		for _, family := range []struct {
+			customized bool
+			dnsAddress func() ([]netip.Addr, error)
+		}{
+			{len(t.options.Inet4RouteAddress) > 0 || len(t.options.Inet4RouteExcludeAddress) > 0, t.options.Inet4DNSAddress},
+			{len(t.options.Inet6RouteAddress) > 0 || len(t.options.Inet6RouteExcludeAddress) > 0, t.options.Inet6DNSAddress},
+		} {
+			if !family.customized {
+				continue
+			}
+			dnsServers, err := family.dnsAddress()
+			if err != nil {
+				return nil, err
+			}
+			if len(dnsServers) == 0 || common.Any(routeRanges, func(it netip.Prefix) bool {
+				return it.Contains(dnsServers[0])
+			}) {
+				continue
+			}
+			routeRanges = append(routeRanges, netip.PrefixFrom(dnsServers[0], dnsServers[0].BitLen()))
+		}
+	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
 	return common.Map(routeRanges, func(it netip.Prefix) netlink.Route {
