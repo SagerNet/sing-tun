@@ -38,7 +38,7 @@ const (
 	mapShrinkRatio     = 4
 
 	flowHoldCapacity = 512
-	flowHoldPerFlow  = 16
+	flowHoldPerFlow  = 128
 )
 
 type ForwardWriteback interface {

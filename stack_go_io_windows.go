@@ -41,10 +41,10 @@ type goWindowsIO struct {
 	// the ring; WintunReceivePacket neither re-signals nor resets it (wintun api/session.c:
 	// CreateEventW(&SecurityAttributes, FALSE, FALSE, NULL)).
 	ringDrained         bool
-	droppedEngineFrames goDropCounter
+	droppedEngineFrames dropCounter
 	wakeAccess          sync.RWMutex
 	closing             atomic.Bool
-	droppedDataFrames   goDropCounter
+	droppedDataFrames   dropCounter
 }
 
 func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
@@ -334,7 +334,7 @@ func (o *goWindowsIO) writePacketBatch(frames []goUDPFrame) error {
 func (o *goWindowsIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 	err := o.transmitFrame(frame)
 	if err == windows.ERROR_BUFFER_OVERFLOW {
-		o.droppedEngineFrames.record(o.stack.logger, "engine frames")
+		o.droppedEngineFrames.record(o.stack.logger, "go: ", "engine frames")
 		return errGoFrameDropped
 	}
 	return err
@@ -357,7 +357,7 @@ func (o *goWindowsIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *Go
 			return os.ErrClosed
 		}
 		if waited >= goTransmitBackoffBudget {
-			o.droppedDataFrames.record(o.stack.logger, "data frames")
+			o.droppedDataFrames.record(o.stack.logger, "go: ", "data frames")
 			return errGoFrameDropped
 		}
 		time.Sleep(backoff)
