@@ -16,8 +16,8 @@ const (
 	tunUDPOffloads = unix.TUN_F_USO4 | unix.TUN_F_USO6
 )
 
-func checkVNETHDREnabled(fd int, name string) (bool, error) {
-	ifr, err := unix.NewIfreq(name)
+func checkVNETHDREnabled(fd int) (bool, error) {
+	ifr, err := unix.NewIfreq("")
 	if err != nil {
 		return false, err
 	}
