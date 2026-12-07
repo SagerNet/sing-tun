@@ -197,7 +197,7 @@ func (t *NativeTun) enableGSO() error {
 		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
 	}
 	if !vnetHdrEnabled {
-		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
+		return E.New("enable offload: IFF_VNET_HDR not enabled")
 	}
 	t.vnetHdr = true
 	t.readBuffer = make([]byte, virtioNetHdrLen+gsoMaxSize)
