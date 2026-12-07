@@ -646,7 +646,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 }
 
 func (t *NativeTun) vnetHeaderEnabled() (bool, error) {
-	return checkVNETHDREnabled(t.tunFd, t.options.Name)
+	return checkVNETHDREnabled(t.tunFd)
 }
 
 func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
