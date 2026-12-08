@@ -429,6 +429,11 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 			}
 			conn.finPending = true
 		case errno == 0:
+			if conn.inspection.active() && !e.inspectChain(conn, &conn.transmitStore.chain, buffered, n, true) {
+				conn.transmitStore.shrinkReserve(buffered)
+				e.abortConn(conn, errGoInspectRejected)
+				return
+			}
 			conn.bufferedTail.Store(buffered + uint64(n))
 			goCount(splice.options.WriteCounters, n)
 			if !e.spliceTransmit(conn) {
