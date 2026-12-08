@@ -6,11 +6,12 @@ import (
 )
 
 type FlowVerdict struct {
-	Action      FlowAction
-	Port        Port
-	Destination netip.AddrPort
-	UDPTimeout  time.Duration
-	NewTracker  func() FlowTracker
+	Action       FlowAction
+	Port         Port
+	Destination  netip.AddrPort
+	UDPTimeout   time.Duration
+	NewTracker   func() FlowTracker
+	NewInspector func() Inspector
 }
 
 type FlowAction uint8
@@ -35,6 +36,19 @@ type FlowTracker interface {
 type FlowHandle interface {
 	CloseFlow()
 }
+
+type Inspector interface {
+	InspectForward(data []byte) InspectAction
+	InspectReverse(data []byte) InspectAction
+}
+
+type InspectAction uint8
+
+const (
+	InspectAccept InspectAction = iota
+	InspectContinue
+	InspectReject
+)
 
 type FlowCloseReason uint8
 

@@ -518,13 +518,10 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 		}
 		return true, false
 	case ActionAccept:
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			if packet.tcpFlags&header.TCPFlagSyn == 0 {
-				return false, true
-			}
-		} else if packet.protocol == uint8(header.UDPProtocolNumber) {
-			packet.verdict = entry.verdict
+		if packet.protocol == uint8(header.TCPProtocolNumber) && packet.tcpFlags&header.TCPFlagSyn == 0 {
+			return false, true
 		}
+		packet.verdict = entry.verdict
 		entry.deadline = now + int64(entry.idle)
 		return false, false
 	case ActionReject:
@@ -604,9 +601,7 @@ func (s *ForwardStage) installSimple(key flowKey, action FlowAction, protocol ui
 func (s *ForwardStage) installAccept(key flowKey, packet *forwardPacket, verdict FlowVerdict, now int64) {
 	entry := s.installSimple(key, ActionAccept, packet.protocol, now)
 	entry.verdict = verdict
-	if packet.protocol == uint8(header.UDPProtocolNumber) {
-		packet.verdict = verdict
-	}
+	packet.verdict = verdict
 }
 
 func (d *ForwardDispatcher) acceptedVerdict(protocol uint8, source netip.AddrPort, destination netip.AddrPort) (FlowVerdict, bool) {
