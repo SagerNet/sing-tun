@@ -42,8 +42,14 @@ type NativeTun struct {
 	options             Options
 	inet4Address        [4]byte
 	inet6Address        [16]byte
-	routeSet            bool
+	routes              []darwinRoute
 	sendMsgX            bool
+}
+
+type darwinRoute struct {
+	destination    netip.Prefix
+	gateway        netip.Addr
+	interfaceIndex int
 }
 
 type iovecBuffer struct {
@@ -443,84 +449,75 @@ func (t *NativeTun) TXChecksumOffload() bool {
 }
 
 func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
-	t.options = tunOptions
-	if t.options.EXP_ExternalConfiguration {
-		return nil
-	}
 	err := t.unsetRoutes()
+	t.options = tunOptions
 	if err != nil {
 		return err
+	}
+	if t.options.EXP_ExternalConfiguration {
+		return nil
 	}
 	return t.setRoutes()
 }
 
 func (t *NativeTun) setRoutes() error {
-	if t.options.FileDescriptor == 0 {
-		routeRanges, err := t.options.BuildAutoRouteRanges(false)
-		if err != nil {
-			return err
-		}
-		if len(routeRanges) > 0 {
-			gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-			for _, destination := range routeRanges {
-				var gateway netip.Addr
-				if destination.Addr().Is4() {
-					gateway = gateway4
-				} else {
-					gateway = gateway6
-				}
-				var interfaceIndex int
-				if t.options.InterfaceScope {
-					iff, err := t.options.InterfaceFinder.ByName(t.options.Name)
-					if err != nil {
-						return err
-					}
-					interfaceIndex = iff.Index
-				}
-				err = execRoute(unix.RTM_ADD, t.options.InterfaceScope, interfaceIndex, destination, gateway)
-				if err != nil {
-					if errors.Is(err, unix.EEXIST) {
-						err = execRoute(unix.RTM_DELETE, false, 0, destination, gateway)
-						if err != nil {
-							return E.Cause(err, "remove existing route: ", destination)
-						}
-						err = execRoute(unix.RTM_ADD, t.options.InterfaceScope, interfaceIndex, destination, gateway)
-						if err != nil {
-							return E.Cause(err, "re-add route: ", destination)
-						}
-					} else {
-						return E.Cause(err, "add route: ", destination)
-					}
-				}
-			}
-			flushDNSCache()
-			t.routeSet = true
-		}
-	}
-	return nil
-}
-
-func (t *NativeTun) unsetRoutes() error {
-	if !t.routeSet {
+	if t.options.FileDescriptor != 0 {
 		return nil
 	}
 	routeRanges, err := t.options.BuildAutoRouteRanges(false)
 	if err != nil {
 		return err
 	}
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	for _, destination := range routeRanges {
-		var gateway netip.Addr
-		if destination.Addr().Is4() {
-			gateway = gateway4
-		} else {
-			gateway = gateway6
-		}
-		err = execRoute(unix.RTM_DELETE, false, 0, destination, gateway)
+	if len(routeRanges) == 0 {
+		return nil
+	}
+	var interfaceIndex int
+	if t.options.InterfaceScope {
+		tunInterface, err := net.InterfaceByName(t.options.Name)
 		if err != nil {
-			err = E.Errors(err, E.Cause(err, "delete route: ", destination))
+			return E.Cause(err, "find tun interface")
+		}
+		interfaceIndex = tunInterface.Index
+	}
+	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
+	for _, destination := range common.Uniq(routeRanges) {
+		installed := darwinRoute{
+			destination:    destination,
+			interfaceIndex: interfaceIndex,
+		}
+		if destination.Addr().Is4() {
+			installed.gateway = gateway4
+		} else {
+			installed.gateway = gateway6
+		}
+		err = installed.exec(unix.RTM_ADD)
+		if errors.Is(err, unix.EEXIST) {
+			err = installed.exec(unix.RTM_DELETE)
+			if err != nil {
+				return E.Cause(err, "remove existing route: ", destination)
+			}
+			err = installed.exec(unix.RTM_ADD)
+			if err != nil {
+				return E.Cause(err, "re-add route: ", destination)
+			}
+		} else if err != nil {
+			return E.Cause(err, "add route: ", destination)
+		}
+		t.routes = append(t.routes, installed)
+	}
+	flushDNSCache()
+	return nil
+}
+
+func (t *NativeTun) unsetRoutes() error {
+	var err error
+	for _, installed := range t.routes {
+		deleteErr := installed.exec(unix.RTM_DELETE)
+		if deleteErr != nil && !errors.Is(deleteErr, unix.ESRCH) {
+			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", installed.destination))
 		}
 	}
+	t.routes = nil
 	return err
 }
 
@@ -533,7 +530,7 @@ func useSocket(domain, typ, proto int, block func(socketFd int) error) error {
 	return block(socketFd)
 }
 
-func execRoute(rtmType int, interfaceScope bool, interfaceIndex int, destination netip.Prefix, gateway netip.Addr) error {
+func (r darwinRoute) exec(rtmType int) error {
 	routeMessage := route.RouteMessage{
 		Type:    rtmType,
 		Version: unix.RTM_VERSION,
@@ -542,22 +539,22 @@ func execRoute(rtmType int, interfaceScope bool, interfaceIndex int, destination
 	}
 	if rtmType == unix.RTM_ADD {
 		routeMessage.Flags |= unix.RTF_UP
-		if interfaceScope {
-			routeMessage.Flags |= unix.RTF_IFSCOPE
-			routeMessage.Index = interfaceIndex
-		}
 	}
-	if gateway.Is4() {
+	if r.interfaceIndex != 0 {
+		routeMessage.Flags |= unix.RTF_IFSCOPE
+		routeMessage.Index = r.interfaceIndex
+	}
+	if r.gateway.Is4() {
 		routeMessage.Addrs = []route.Addr{
-			syscall.RTAX_DST:     &route.Inet4Addr{IP: destination.Addr().As4()},
-			syscall.RTAX_NETMASK: &route.Inet4Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(destination.Bits(), 32)).String()).As4()},
-			syscall.RTAX_GATEWAY: &route.Inet4Addr{IP: gateway.As4()},
+			syscall.RTAX_DST:     &route.Inet4Addr{IP: r.destination.Addr().As4()},
+			syscall.RTAX_NETMASK: &route.Inet4Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(r.destination.Bits(), 32)).String()).As4()},
+			syscall.RTAX_GATEWAY: &route.Inet4Addr{IP: r.gateway.As4()},
 		}
 	} else {
 		routeMessage.Addrs = []route.Addr{
-			syscall.RTAX_DST:     &route.Inet6Addr{IP: destination.Addr().As16()},
-			syscall.RTAX_NETMASK: &route.Inet6Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(destination.Bits(), 128)).String()).As16()},
-			syscall.RTAX_GATEWAY: &route.Inet6Addr{IP: gateway.As16()},
+			syscall.RTAX_DST:     &route.Inet6Addr{IP: r.destination.Addr().As16()},
+			syscall.RTAX_NETMASK: &route.Inet6Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(r.destination.Bits(), 128)).String()).As16()},
+			syscall.RTAX_GATEWAY: &route.Inet6Addr{IP: r.gateway.As16()},
 		}
 	}
 	request, err := routeMessage.Marshal()
