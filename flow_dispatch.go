@@ -266,7 +266,9 @@ func (d *ForwardDispatcher) handleHit(key flowKey, entry *flowEntry, packet *for
 		entry.deadline = now + int64(entry.idle)
 		return false
 	case ActionReject:
-		entry.deadline = now + int64(entry.idle)
+		if entry.idle > 0 {
+			entry.deadline = now + int64(entry.idle)
+		}
 		d.stageReject(packet)
 		return true
 	default:
@@ -306,7 +308,7 @@ func (d *ForwardDispatcher) judgeAndInstall(key flowKey, packet *forwardPacket, 
 					d.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				d.installSimple(key, ActionReject, packet.protocol, now)
+				d.insertEntry(key, &flowEntry{action: ActionReject, deadline: now + int64(time.Second)}, now)
 				d.stageReject(packet)
 				return true
 			}
