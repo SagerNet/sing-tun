@@ -408,23 +408,7 @@ func (d *ForwardDispatcher) createFlow(packet *forwardPacket, verdict FlowVerdic
 	}
 	selector, reverseKey, allocated := nat.allocateSelector(packet.protocol, portAddress, serverAddress, serverPort, packet.source.Port())
 	if !allocated {
-		now := d.now()
-		for key, entry := range d.table {
-			flow := entry.flow
-			if flow == nil || flow.nat != nat || !d.entryExpired(entry, now) {
-				continue
-			}
-			candidate := flow.reverseKey.destination.Port()
-			if flow.reverseKey != nat.reverseKeyFor(packet.protocol, portAddress, serverAddress, serverPort, candidate) {
-				continue
-			}
-			d.removeEntry(key, entry, FlowCloseTimeout)
-			selector, reverseKey, allocated = nat.allocateSelector(packet.protocol, portAddress, serverAddress, serverPort, candidate)
-			break
-		}
-		if !allocated {
-			return nil, createFlowExhausted
-		}
+		return nil, createFlowExhausted
 	}
 	var udpTimeout time.Duration
 	if packet.protocol == uint8(header.UDPProtocolNumber) {
