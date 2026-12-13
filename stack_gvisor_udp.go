@@ -23,6 +23,7 @@ import (
 )
 
 type UDPForwarder struct {
+	Users   []GVisorUser
 	ctx     context.Context
 	stack   *stack.Stack
 	handler Handler
@@ -54,7 +55,11 @@ func (f *UDPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pac
 	destination := M.SocksaddrFrom(AddrFromAddress(id.LocalAddress), id.LocalPort)
 	data := pkt.Data()
 	payload, _ := data.PullUp(data.Size())
-	f.udpNat.NewPacket([][]byte{payload}, source, destination, pkt)
+	var user string
+	if f.Users != nil {
+		user = f.Users[pkt.Mark].Name
+	}
+	f.udpNat.newPacket([][]byte{payload}, source, destination, pkt, user)
 	return true
 }
 
@@ -77,14 +82,19 @@ func (f *UDPForwarder) PreparePacketConnection(source M.Socksaddr, destination M
 	} else {
 		sourceNetwork = header.IPv6ProtocolNumber
 	}
-	switch f.handler.JudgeFlow(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort(), firstPacket).Action {
+	handler, ctx := f.handler, f.ctx
+	if f.Users != nil {
+		user := &f.Users[firstPacketBuffer.Mark]
+		handler, ctx = user, user.Context
+	}
+	switch handler.JudgeFlow(uint8(header.UDPProtocolNumber), source.AddrPort(), destination.AddrPort(), firstPacket).Action {
 	case ActionReject:
 		gWriteUnreachable(f.stack, userData.(*stack.PacketBuffer))
 		return false, nil, nil, nil
 	case ActionDrop:
 		return false, nil, nil, nil
 	case ActionHijackDNS:
-		f.handler.NewDNSPacket(firstPacket, source, destination, &UDPBackWriter{
+		handler.NewDNSPacket(firstPacket, source, destination, &UDPBackWriter{
 			stack:         f.stack,
 			source:        AddressFromAddr(source.Addr),
 			sourcePort:    source.Port,
@@ -99,7 +109,7 @@ func (f *UDPForwarder) PreparePacketConnection(source M.Socksaddr, destination M
 		sourcePort:    source.Port,
 		sourceNetwork: sourceNetwork,
 	}
-	return true, f.ctx, writer, nil
+	return true, ctx, writer, nil
 }
 
 type UDPBackWriter struct {

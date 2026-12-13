@@ -26,6 +26,12 @@ type Handler interface {
 	N.UDPConnectionHandlerEx
 }
 
+type UserHandler interface {
+	Handler
+	JudgeFlowWithUser(user string, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) FlowVerdict
+	NewDNSPacketWithUser(user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter)
+}
+
 type Tun interface {
 	io.ReadWriter
 	Name() (string, error)
