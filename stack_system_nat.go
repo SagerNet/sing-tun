@@ -9,12 +9,15 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip/header"
 )
 
+const tcpNatShrinkThreshold = 256
+
 type TCPNat struct {
 	portIndex  uint16
 	portAccess sync.RWMutex
 	addrAccess sync.RWMutex
 	addrMap    map[tcpNatKey]uint16
 	portMap    map[uint16]*TCPSession
+	peakSize   int
 }
 
 type tcpNatKey struct {
@@ -85,6 +88,11 @@ func (n *TCPNat) checkTimeout() {
 			delete(n.portMap, e.port)
 		}
 		e.session.Unlock()
+	}
+	if len(n.portMap) == 0 && len(n.addrMap) == 0 && n.peakSize > tcpNatShrinkThreshold {
+		n.addrMap = make(map[tcpNatKey]uint16)
+		n.portMap = make(map[uint16]*TCPSession)
+		n.peakSize = 0
 	}
 	n.portAccess.Unlock()
 	n.addrAccess.Unlock()
@@ -169,6 +177,9 @@ func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags
 		LastActive:  time.Now(),
 	}
 	n.addrMap[key] = nextPort
+	if len(n.portMap) > n.peakSize {
+		n.peakSize = len(n.portMap)
+	}
 	return nextPort
 }
 
