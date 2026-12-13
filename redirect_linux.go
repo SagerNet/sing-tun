@@ -40,6 +40,7 @@ type autoRedirect struct {
 	redirectServer          *redirectServer
 	enableIPv4              bool
 	enableIPv6              bool
+	rpFilterRestore         []rpFilterState
 	iptablesPath            string
 	ip6tablesPath           string
 	useNFTables             bool
@@ -59,6 +60,11 @@ type autoRedirect struct {
 	redirectRoutesActive    bool
 	dockerFirewallMonitor   *nftables.Monitor
 	dockerFirewallDone      chan struct{}
+}
+
+type rpFilterState struct {
+	path  string
+	value string
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
@@ -282,6 +288,7 @@ func (r *autoRedirect) Close() error {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 			r.cleanupNFTables()
 			r.cleanupRedirectRoutes()
+			r.restoreRPFilter()
 			return nil
 		})
 		if r.ownedNetworkMonitor {
@@ -289,6 +296,7 @@ func (r *autoRedirect) Close() error {
 		}
 	} else {
 		r.cleanupIPTables()
+		r.restoreRPFilter()
 	}
 	return err
 }
@@ -375,14 +383,15 @@ func (r *autoRedirect) enableForwarding() {
 	if runtime.GOOS == "android" {
 		return
 	}
-	write := func(path string, value string, prepare func()) {
+	write := func(path string, value string, prepare func()) string {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read ", path))
-			return
+			return ""
 		}
-		if strings.TrimSpace(string(content)) == value {
-			return
+		previous := strings.TrimSpace(string(content))
+		if previous == value {
+			return ""
 		}
 		if prepare != nil {
 			prepare()
@@ -390,21 +399,51 @@ func (r *autoRedirect) enableForwarding() {
 		err = os.WriteFile(path, []byte(value), 0o644)
 		if err != nil {
 			r.logger.Warn(E.Cause(err, "write ", path))
+			return ""
 		}
+		return previous
 	}
 	if r.enableIPv4 {
 		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
+		disableRPFilter := func(name string) {
+			path := "/proc/sys/net/ipv4/conf/" + name + "/rp_filter"
+			if previous := write(path, "0", nil); previous != "" {
+				r.rpFilterRestore = append(r.rpFilterRestore, rpFilterState{path, previous})
+			}
+		}
+		// devinet_copy_dflt_conf propagates default to interfaces until a per-interface write disables inheritance.
+		disableRPFilter("default")
 		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv4/conf"))
 		}
 		for _, entry := range entries {
-			write("/proc/sys/net/ipv4/conf/"+entry.Name()+"/rp_filter", "0", nil)
+			if entry.Name() != "default" {
+				disableRPFilter(entry.Name())
+			}
 		}
 	}
 	if r.enableIPv6 {
 		write("/proc/sys/net/ipv6/conf/all/forwarding", "1", r.overruleAcceptRA)
 	}
+}
+
+func (r *autoRedirect) restoreRPFilter() {
+	for _, state := range r.rpFilterRestore {
+		content, err := os.ReadFile(state.path)
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read ", state.path))
+			continue
+		}
+		if strings.TrimSpace(string(content)) != "0" {
+			continue
+		}
+		err = os.WriteFile(state.path, []byte(state.value), 0o644)
+		if err != nil {
+			r.logger.Warn(E.Cause(err, "restore ", state.path))
+		}
+	}
+	r.rpFilterRestore = nil
 }
 
 // Writing conf/all/forwarding=1 purges RA-learned default routes on every
