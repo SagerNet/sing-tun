@@ -614,6 +614,7 @@ func (r *autoRedirect) redirectPort() uint16 {
 // default network with a rule matching fwmark 0x0/0xffff without a uid range.
 const (
 	androidRouteTableOffsetFromIndex = 1000
+	androidLocalNetID                = 99
 	androidExplicitSelectMask        = 0x10000
 	androidSecureVPNMask             = 0x20000
 	androidBypassableVPNMask         = 0x30000

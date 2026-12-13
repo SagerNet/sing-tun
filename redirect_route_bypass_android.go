@@ -18,8 +18,10 @@ func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
 	}
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
-	r.cleanupStaleRouteRules(r.androidVPNServiceRulePriority(), 0)
-	r.cleanupStaleRouteRules(r.androidVPNServiceRulePriority()+1, 0)
+	priority := r.androidVPNServiceRulePriority()
+	r.cleanupStaleRouteRules(priority, 0)
+	r.cleanupStaleRouteRules(priority+1, 0)
+	r.cleanupStaleRouteRules(priority+2, 0)
 	r.bypassRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.redirectRouteTableIndex, r.tproxyRouteTableIndex)
 	r.bypassAddresses = addresses
 	err := r.rebuildBypassRouteLocked()
@@ -259,7 +261,7 @@ func routeSourceEquals(left *net.IPNet, right *net.IPNet) bool {
 
 func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 	rule := netlink.NewRule()
-	rule.Priority = r.androidVPNServiceRulePriority() + 1
+	rule.Priority = r.androidVPNServiceRulePriority() + 2
 	rule.Family = family
 	rule.Table = r.bypassRouteTableIndex
 	if !r.bypassRouteDportUnsupported && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
@@ -277,12 +279,8 @@ func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 }
 
 func (r *autoRedirect) bypassRouteSources(family int, ruleList []netlink.Rule) []netlink.Route {
-	tables := discoverAndroidVPNServiceTables(ruleList, r.tunOptions.Name)
-	var sourceTables []int
-	if tables.localNetwork > 0 {
-		sourceTables = append(sourceTables, tables.localNetwork)
-	}
-	sourceTables = append(sourceTables, tables.physical...)
+	tables := discoverAndroidVPNServiceTables(ruleList)
+	sourceTables := slices.Concat(tables.localNetwork, tables.physical)
 	var specificRoutes []netlink.Route
 	var defaultRoutes []netlink.Route
 	for _, sourceTable := range sourceTables {
