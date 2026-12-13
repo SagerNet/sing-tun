@@ -266,9 +266,7 @@ func (d *ForwardDispatcher) handleHit(key flowKey, entry *flowEntry, packet *for
 		entry.deadline = now + int64(entry.idle)
 		return false
 	case ActionReject:
-		if entry.idle > 0 {
-			entry.deadline = now + int64(entry.idle)
-		}
+		entry.deadline = now + int64(entry.idle)
 		d.stageReject(packet)
 		return true
 	default:
@@ -308,7 +306,6 @@ func (d *ForwardDispatcher) judgeAndInstall(key flowKey, packet *forwardPacket, 
 					d.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				d.insertEntry(key, &flowEntry{action: ActionReject, deadline: now + int64(time.Second)}, now)
 				d.stageReject(packet)
 				return true
 			}
@@ -411,7 +408,23 @@ func (d *ForwardDispatcher) createFlow(packet *forwardPacket, verdict FlowVerdic
 	}
 	selector, reverseKey, allocated := nat.allocateSelector(packet.protocol, portAddress, serverAddress, serverPort, packet.source.Port())
 	if !allocated {
-		return nil, createFlowExhausted
+		now := d.now()
+		for key, entry := range d.table {
+			flow := entry.flow
+			if flow == nil || flow.nat != nat || !d.entryExpired(entry, now) {
+				continue
+			}
+			candidate := flow.reverseKey.destination.Port()
+			if flow.reverseKey != nat.reverseKeyFor(packet.protocol, portAddress, serverAddress, serverPort, candidate) {
+				continue
+			}
+			d.removeEntry(key, entry, FlowCloseTimeout)
+			selector, reverseKey, allocated = nat.allocateSelector(packet.protocol, portAddress, serverAddress, serverPort, candidate)
+			break
+		}
+		if !allocated {
+			return nil, createFlowExhausted
+		}
 	}
 	var udpTimeout time.Duration
 	if packet.protocol == uint8(header.UDPProtocolNumber) {
