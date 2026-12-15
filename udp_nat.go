@@ -70,7 +70,6 @@ const (
 )
 
 type udpNatSessionKey struct {
-	user            string
 	sourceAddr      netip.Addr
 	destinationAddr netip.Addr
 	sourcePort      uint16
@@ -353,11 +352,7 @@ func (s *UDPNat) unregisterClass(conn *udpNatConn) {
 }
 
 func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
-	s.newPacket(bufferSlices, source, destination, userData, "")
-}
-
-func (s *UDPNat) newPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any, user string) {
-	conn, ok := s.getOrCreateConn(source, destination, userData, user)
+	conn, ok := s.getOrCreateConn(source, destination, userData)
 	if !ok {
 		return
 	}
@@ -374,12 +369,11 @@ func (s *UDPNat) newPacket(bufferSlices [][]byte, source M.Socksaddr, destinatio
 	conn.enqueue(buffer, destination)
 }
 
-func (s *UDPNat) getOrCreateConn(source M.Socksaddr, destination M.Socksaddr, userData any, user string) (*udpNatConn, bool) {
+func (s *UDPNat) getOrCreateConn(source M.Socksaddr, destination M.Socksaddr, userData any) (*udpNatConn, bool) {
 	if s.state.Load() != udpNatStateStarted {
 		return nil, false
 	}
 	key := udpNatSessionKey{
-		user:       user,
 		sourceAddr: source.Addr.Unmap(),
 		sourcePort: source.Port,
 	}
@@ -561,7 +555,7 @@ func (s *UDPNat) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr, de
 		return
 	}
 	for index, buffer := range buffers {
-		conn, ok := s.getOrCreateConn(sources[index], destination, userData, "")
+		conn, ok := s.getOrCreateConn(sources[index], destination, userData)
 		if !ok {
 			buffer.Release()
 			continue

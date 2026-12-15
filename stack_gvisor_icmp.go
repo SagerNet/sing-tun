@@ -21,7 +21,6 @@ import (
 )
 
 type ICMPForwarder struct {
-	Users   []GVisorUser
 	stack   *stack.Stack
 	handler Handler
 	logger  logger.Logger
@@ -42,7 +41,6 @@ type icmpFlowKey struct {
 }
 
 type icmpFlow struct {
-	mark     uint32
 	port     Port
 	tracker  FlowTracker
 	deadline time.Time
@@ -99,10 +97,6 @@ func (f *ICMPForwarder) Close() error {
 }
 
 func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-	handler := f.handler
-	if f.Users != nil {
-		handler = &f.Users[pkt.Mark]
-	}
 	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
 		ipHdr := header.IPv4(pkt.NetworkHeader().Slice())
 		icmpHdr := header.ICMPv4(pkt.TransportHeader().Slice())
@@ -118,7 +112,7 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 		if f.forwardCached(key, pkt) {
 			return true
 		}
-		verdict := handler.JudgeFlow(
+		verdict := f.handler.JudgeFlow(
 			uint8(header.ICMPv4ProtocolNumber),
 			netip.AddrPortFrom(key.source, identifier),
 			netip.AddrPortFrom(key.destination, identifier),
@@ -186,7 +180,7 @@ func (f *ICMPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pa
 		if f.forwardCached(key, pkt) {
 			return true
 		}
-		verdict := handler.JudgeFlow(
+		verdict := f.handler.JudgeFlow(
 			uint8(header.ICMPv6ProtocolNumber),
 			netip.AddrPortFrom(key.source, identifier),
 			netip.AddrPortFrom(key.destination, identifier),
@@ -256,10 +250,6 @@ func (f *ICMPForwarder) forwardCached(key icmpFlowKey, pkt *stack.PacketBuffer) 
 		if flow.closed.Load() {
 			delete(f.flows, key)
 			loaded = false
-		} else if f.Users != nil && flow.mark != pkt.Mark {
-			delete(f.flows, key)
-			flow.close(FlowCloseReset)
-			loaded = false
 		} else if now.After(flow.deadline) {
 			delete(f.flows, key)
 			flow.close(FlowCloseTimeout)
@@ -308,7 +298,7 @@ func (f *ICMPForwarder) installFlow(key icmpFlowKey, verdict FlowVerdict, pkt *s
 			}
 		}
 	}
-	flow := &icmpFlow{mark: pkt.Mark, port: port, deadline: now.Add(defaultICMPTimeout)}
+	flow := &icmpFlow{port: port, deadline: now.Add(defaultICMPTimeout)}
 	if verdict.NewTracker != nil {
 		flow.tracker = verdict.NewTracker()
 		if flow.tracker != nil {
