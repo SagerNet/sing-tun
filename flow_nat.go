@@ -29,6 +29,7 @@ type portNAT struct {
 type natShard struct {
 	access sync.RWMutex
 	flows  map[flowKey]*forwardFlow
+	peak   int
 }
 
 func newPortNAT(port Port) *portNAT {
@@ -67,6 +68,9 @@ func (n *portNAT) insert(key flowKey, flow *forwardFlow) {
 	shard := n.shard(key)
 	shard.access.Lock()
 	shard.flows[key] = flow
+	if len(shard.flows) > shard.peak {
+		shard.peak = len(shard.flows)
+	}
 	shard.access.Unlock()
 }
 
@@ -74,6 +78,14 @@ func (n *portNAT) delete(key flowKey) {
 	shard := n.shard(key)
 	shard.access.Lock()
 	delete(shard.flows, key)
+	if shard.peak > mapShrinkThreshold && len(shard.flows) <= shard.peak/mapShrinkRatio {
+		flows := make(map[flowKey]*forwardFlow, len(shard.flows))
+		for remainingKey, remainingFlow := range shard.flows {
+			flows[remainingKey] = remainingFlow
+		}
+		shard.flows = flows
+		shard.peak = len(flows)
+	}
 	shard.access.Unlock()
 }
 
