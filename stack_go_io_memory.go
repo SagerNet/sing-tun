@@ -69,8 +69,6 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	if o.tun.closed.Load() {
 		return 0, false, os.ErrClosed
 	}
-	o.tun.inboundHeadroom.Store(int32(options.FrontHeadroom))
-	o.tun.inboundRearSpace.Store(int32(options.RearHeadroom))
 	o.tun.inboundAccess.Lock()
 	popped := 0
 	for popped < len(frames) && !o.tun.inbound.empty() {
@@ -93,7 +91,6 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		}
 		if options.NeedHeadroom() {
 			buffer = options.Copy(buffer)
-			options.PostReturn(buffer)
 		}
 		o.handed = append(o.handed, buffer)
 		frames[count] = goFrame{buffer: buffer, meta: meta}

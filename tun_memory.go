@@ -46,8 +46,6 @@ type MemoryTun struct {
 	inboundAccess    sync.Mutex
 	inbound          goPacketRing
 	inboundWritable  *sync.Cond
-	inboundHeadroom  atomic.Int32
-	inboundRearSpace atomic.Int32
 	outbound         *OutboundQueue
 	writableAccess   sync.Mutex
 	writable         []*OutboundQueue
@@ -100,24 +98,24 @@ func (t *MemoryTun) Read(p []byte) (int, error) {
 }
 
 func (t *MemoryTun) Write(p []byte) (int, error) {
-	packets := [1][]byte{p}
-	_, err := t.WritePackets(packets[:])
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return 0, os.ErrInvalid
 }
 
-func (t *MemoryTun) WritePackets(packets [][]byte) (int, error) {
-	return t.writePackets(packets, false)
+func (t *MemoryTun) WriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, false)
 }
 
-func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
-	_, err := t.writePackets(packets, true)
+func (t *MemoryTun) WaitWriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, true)
+}
+
+func (t *MemoryTun) writeBuffers(buffers []*buf.Buffer, wait bool) error {
+	consumed, err := t.enqueueInbound(buffers, wait)
+	buf.ReleaseMulti(buffers[consumed:])
 	return err
 }
 
-func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+func (t *MemoryTun) enqueueInbound(buffers []*buf.Buffer, wait bool) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -127,12 +125,13 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		t.inboundAccess.Unlock()
 		return 0, nil
 	}
-	headroom := int(t.inboundHeadroom.Load())
-	rearSpace := int(t.inboundRearSpace.Load())
-	accepted := 0
+	consumed := 0
 	notify := false
-	for _, packet := range packets {
-		if len(packet) == 0 || len(packet) > t.linkHeaderLength+memoryTunMaxPacketSize {
+	for _, buffer := range buffers {
+		size := buffer.Len()
+		if size == 0 || size > t.linkHeaderLength+memoryTunMaxPacketSize {
+			buffer.Release()
+			consumed++
 			continue
 		}
 		for wait && t.inbound.full() {
@@ -146,32 +145,27 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 			}
 			if t.closed.Load() {
 				t.inboundAccess.Unlock()
-				return accepted, os.ErrClosed
+				return consumed, os.ErrClosed
 			}
 			if !t.attached.Load() {
 				t.inboundAccess.Unlock()
-				return accepted, nil
+				return consumed, nil
 			}
-			headroom = int(t.inboundHeadroom.Load())
-			rearSpace = int(t.inboundRearSpace.Load())
 		}
 		if t.inbound.full() {
-			continue
+			break
 		}
 		if t.inbound.empty() {
 			notify = true
 		}
-		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
-		buffer.Resize(headroom, 0)
-		buffer.Write(packet)
 		t.inbound.push(buffer, nil, 0)
-		accepted++
+		consumed++
 	}
 	t.inboundAccess.Unlock()
 	if notify {
 		t.wakeEngine()
 	}
-	return accepted, nil
+	return consumed, nil
 }
 
 func (t *MemoryTun) Close() error {

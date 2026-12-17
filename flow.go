@@ -121,6 +121,8 @@ func portCapability[T any](port any) (T, bool) {
 	return zero, false
 }
 
+const MaxReturnHeadroom = PacketOffset + OffloadOffset
+
 type Return interface {
 	ReturnHeadroom() int
 	ReturnPackets(packets [][]byte) [][]byte

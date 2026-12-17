@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -528,7 +529,7 @@ func TestGoMemoryPathMTU(t *testing.T) {
 		reply, built := BuildICMPError(packet, ICMPErrorPacketTooBig, netip.Addr{}, header.IPv6MinimumMTU, 0)
 		if built {
 			tooBig.Add(1)
-			fixture.memoryTun.WritePackets([][]byte{reply})
+			fixture.memoryTun.WriteBuffers([]*buf.Buffer{buf.As(reply)})
 		}
 		return false
 	})
