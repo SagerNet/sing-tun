@@ -552,10 +552,7 @@ func (s *ForwardStage) install(judgement *flowJudgement, packet *forwardPacket, 
 		if entryExpired(existing, now) {
 			s.removeEntry(key, existing, FlowCloseTimeout)
 		} else {
-			handled, remove := s.handleHit(existing, packet, raw, now, meta)
-			if remove {
-				s.removeEntry(key, existing, FlowCloseReset)
-			}
+			handled, _ := s.handleHit(existing, packet, raw, now, meta)
 			return handled
 		}
 	}
