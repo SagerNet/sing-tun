@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -138,46 +139,69 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 			return errGoFrameDropped
 		}
 	}
-	queue := o.tun.outbound
-	if o.tun.route != nil {
-		routed := o.tun.route(packet)
-		if routed != nil {
-			queue = routed
-		}
-	}
+	queue := o.tun.outboundQueue(packet, netip.Addr{})
 	if owner != nil {
 		owner.outboundQueue.Store(queue)
 	}
 	offload := o.tun.offload.Load()
-	segmentation := memoryTunOffloadTCPSegmentation
-	if meta.gsoType == goUDPGSOType {
-		segmentation = memoryTunOffloadUDPSegmentation
+	fragments, ok := o.segment(queue, packet, &meta, offload)
+	if !ok {
+		frame.Release()
+		return errGoFrameDropped
 	}
-	var fragments [][]byte
-	mtu := o.tun.MTU()
-	switch {
-	case meta.gsoType == goGSONone && length > mtu:
-		meta.completeChecksum(packet)
-		var fragmentsBuilt bool
-		fragments, fragmentsBuilt = goFragmentPacket(&o.stack.fragmentIdentification, packet, mtu)
-		if !fragmentsBuilt {
-			frame.Release()
-			return errGoFrameDropped
-		}
-	case meta.gsoType != goGSONone && offload&segmentation == 0:
-		var segmented bool
-		fragments, segmented = goSegmentPacket(packet, meta)
-		if !segmented {
-			frame.Release()
-			return errGoFrameDropped
-		}
-	default:
+	if fragments == nil {
 		if offload&memoryTunOffloadChecksum == 0 {
 			meta.completeChecksum(packet)
 		}
 		o.tun.encodeLinkHeader(frame.Bytes(), meta)
 	}
 	return queue.enqueue(frame, fragments, class, owner, segmentEnd)
+}
+
+func (o *goMemoryIO) segment(queue *OutboundQueue, packet []byte, meta *ForwardFrameMeta, offload uint32) ([][]byte, bool) {
+	mtu := queue.mtu()
+	if meta.gsoType == goGSONone {
+		if len(packet) <= mtu {
+			return nil, true
+		}
+		meta.completeChecksum(packet)
+		return o.tun.segmentForMTU(packet, mtu, !meta.forwarded)
+	}
+	size := mtu - int(meta.segmentHeaderLength(packet))
+	if int(meta.gsoSize) > size {
+		if meta.gsoType == goUDPGSOType || size <= 0 {
+			return o.fragmentSegments(packet, *meta, mtu)
+		}
+		meta.gsoSize = uint16(size)
+	}
+	segmentation := memoryTunOffloadTCPSegmentation
+	if meta.gsoType == goUDPGSOType {
+		segmentation = memoryTunOffloadUDPSegmentation
+	}
+	if offload&segmentation != 0 {
+		return nil, true
+	}
+	return goSegmentPacket(packet, *meta)
+}
+
+func (o *goMemoryIO) fragmentSegments(packet []byte, meta ForwardFrameMeta, mtu int) ([][]byte, bool) {
+	segments, ok := goSegmentPacket(packet, meta)
+	if !ok {
+		return nil, false
+	}
+	var fragments [][]byte
+	for _, segment := range segments {
+		if len(segment) <= mtu {
+			fragments = append(fragments, segment)
+			continue
+		}
+		parts, ok := goFragmentPacket(&o.tun.fragmentID, segment, mtu)
+		if !ok {
+			return nil, false
+		}
+		fragments = append(fragments, parts...)
+	}
+	return fragments, true
 }
 
 func goSegmentPacket(packet []byte, meta ForwardFrameMeta) ([][]byte, bool) {
@@ -273,6 +297,10 @@ func (o *goMemoryIO) flush() {
 
 func (o *goMemoryIO) mtu() int {
 	return o.tun.MTU()
+}
+
+func (o *goMemoryIO) pathMTU(destination netip.Addr) int {
+	return int(o.tun.PathMTU(destination))
 }
 
 func (o *goMemoryIO) transmitPrefix() int {

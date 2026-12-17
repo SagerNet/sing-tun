@@ -167,7 +167,7 @@ type GoConn struct {
 	deathClass              uint8
 	peerWindowShift         uint8
 	localWindowShift        uint8
-	peerMSS                 uint16
+	localMSS                uint16
 	effectiveMSS            atomic.Uint32
 	lastPeerWindow          uint16
 	handshakeLength         uint8
