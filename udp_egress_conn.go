@@ -13,57 +13,89 @@ import (
 )
 
 type UDPEgressConn struct {
-	anchor     *net.UDPConn
-	pool       *UDPEgressPool
-	packetChan chan udpEgressConnPacket
-	doneChan   chan struct{}
-	closeOnce  sync.Once
-	readWait   sync.WaitGroup
+	anchor    *net.UDPConn
+	pool      *UDPEgressPool
+	closeOnce sync.Once
 }
 
-type udpEgressConnPacket struct {
+type udpEgressQueue struct {
+	packets chan udpEgressPacket
+	done    chan struct{}
+	readers sync.WaitGroup
+}
+
+type udpEgressPacket struct {
 	buffer *buf.Buffer
 	source netip.AddrPort
 	err    error
 }
 
 func NewUDPEgressConn(anchor *net.UDPConn, pool *UDPEgressPool) *UDPEgressConn {
-	conn := &UDPEgressConn{
-		anchor:     anchor,
-		pool:       pool,
-		packetChan: make(chan udpEgressConnPacket, 64),
-		doneChan:   make(chan struct{}),
-	}
-	conn.readWait.Add(2)
-	go conn.read(anchor.ReadFromUDPAddrPort)
-	go conn.read(pool.ReceiveEgress)
-	return conn
+	return &UDPEgressConn{anchor: anchor, pool: pool}
 }
 
-func (c *UDPEgressConn) read(readPacket func([]byte) (int, netip.AddrPort, error)) {
-	defer c.readWait.Done()
+func (p *UDPEgressPool) ReceiveEgress(buffer []byte) (int, netip.AddrPort, error) {
+	return p.readFrom(nil, buffer)
+}
+
+func (p *UDPEgressPool) readFrom(anchor *net.UDPConn, buffer []byte) (int, netip.AddrPort, error) {
+	p.access.Lock()
+	if p.port == 0 {
+		p.access.Unlock()
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	queue := p.packets
+	if queue == nil {
+		queue = &udpEgressQueue{packets: make(chan udpEgressPacket, 128), done: make(chan struct{})}
+		p.packets = queue
+		if anchor != nil {
+			queue.readers.Go(func() { queue.read(anchor, true) })
+		}
+		p.attachLocked(func(member *udpEgressMember) {
+			queue.readers.Go(func() { queue.read(member.conn, false) })
+		})
+	}
+	p.access.Unlock()
+	packet, loaded := <-queue.packets
+	if !loaded {
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	if packet.err != nil {
+		return 0, netip.AddrPort{}, packet.err
+	}
+	copied := copy(buffer, packet.buffer.Bytes())
+	packet.buffer.Release()
+	return copied, packet.source, nil
+}
+
+func (q *udpEgressQueue) read(conn *net.UDPConn, anchor bool) {
 	for {
-		buffer := buf.NewSize(udpEgressBufferSize)
-		dataLength, source, err := readPacket(buffer.FreeBytes())
+		buffer := buf.NewSize(65535)
+		dataLength, source, err := conn.ReadFromUDPAddrPort(buffer.FreeBytes())
 		if err != nil {
 			buffer.Release()
-			if E.IsClosed(err) {
+			if !anchor || E.IsClosed(err) {
 				return
 			}
-			select {
-			case c.packetChan <- udpEgressConnPacket{err: err}:
-			case <-c.doneChan:
-				return
-			}
-			continue
+			buffer = nil
+		} else {
+			buffer.Extend(dataLength)
 		}
-		buffer.Extend(dataLength)
 		select {
-		case c.packetChan <- udpEgressConnPacket{buffer: buffer, source: source}:
-		case <-c.doneChan:
+		case q.packets <- udpEgressPacket{buffer: buffer, source: source, err: err}:
+		case <-q.done:
 			buffer.Release()
 			return
 		}
+	}
+}
+
+func (q *udpEgressQueue) close() {
+	close(q.done)
+	q.readers.Wait()
+	close(q.packets)
+	for packet := range q.packets {
+		packet.buffer.Release()
 	}
 }
 
@@ -76,17 +108,7 @@ func (c *UDPEgressConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
 }
 
 func (c *UDPEgressConn) ReadFromUDPAddrPort(buffer []byte) (int, netip.AddrPort, error) {
-	select {
-	case packet := <-c.packetChan:
-		if packet.err != nil {
-			return 0, netip.AddrPort{}, packet.err
-		}
-		copied := copy(buffer, packet.buffer.Bytes())
-		packet.buffer.Release()
-		return copied, packet.source, nil
-	case <-c.doneChan:
-		return 0, netip.AddrPort{}, net.ErrClosed
-	}
+	return c.pool.readFrom(c.anchor, buffer)
 }
 
 func (c *UDPEgressConn) WriteTo(buffer []byte, addr net.Addr) (int, error) {
@@ -123,20 +145,8 @@ func (c *UDPEgressConn) SetWriteDeadline(t time.Time) error {
 
 func (c *UDPEgressConn) Close() error {
 	c.closeOnce.Do(func() {
-		close(c.doneChan)
 		c.anchor.Close()
 		c.pool.Close()
-		c.readWait.Wait()
-		for {
-			select {
-			case packet := <-c.packetChan:
-				if packet.buffer != nil {
-					packet.buffer.Release()
-				}
-			default:
-				return
-			}
-		}
 	})
 	return nil
 }
