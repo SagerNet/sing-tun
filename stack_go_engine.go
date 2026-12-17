@@ -524,20 +524,23 @@ func (e *goEngine) handleMessage(message *goMessage) {
 	case goMessageInject:
 		e.processInjected()
 	case goMessageJudged:
-		e.dispatchStage.ResumeJudged(e.processResumed)
+		e.dispatchStage.resumeJudged(e.processResumed)
 	}
 }
 
-func (e *goEngine) processResumed(packet []byte, meta ForwardFrameMeta) {
+func (e *goEngine) processResumed(packet []byte, meta ForwardFrameMeta, verdict FlowVerdict) {
 	options := e.packetReadOptions.Load()
 	buffer := options.NewBufferSize(len(packet))
 	common.Must1(buffer.Write(packet))
 	options.PostReturn(buffer)
-	e.processSingleFrame(buffer, meta)
+	e.processFrameWithDispatch(&goFrame{buffer: buffer, meta: meta}, true, verdict)
+	e.flushPacketUploads()
+	e.platformIO.flush()
+	buffer.Release()
 }
 
 func (e *goEngine) processSingleFrame(buffer *buf.Buffer, meta ForwardFrameMeta) {
-	e.processFrame(&goFrame{buffer: buffer, meta: meta})
+	e.processFrameWithDispatch(&goFrame{buffer: buffer, meta: meta}, false, FlowVerdict{})
 	e.flushPacketUploads()
 	e.platformIO.flush()
 	buffer.Release()
@@ -669,6 +672,10 @@ func (e *goEngine) processBurst() error {
 }
 
 func (e *goEngine) processFrame(frame *goFrame) {
+	e.processFrameWithDispatch(frame, false, FlowVerdict{})
+}
+
+func (e *goEngine) processFrameWithDispatch(frame *goFrame, skipDispatch bool, verdict FlowVerdict) {
 	if frame.meta.gsoType == goUDPGSOType {
 		e.processUDPSegments(frame)
 		return
@@ -689,7 +696,7 @@ func (e *goEngine) processFrame(frame *goFrame) {
 			if e.dispatchStage.ReturnParsed(packet, frame.meta, &parsed) {
 				return
 			}
-			if !e.hasLocalEndpoint(&parsed) && e.dispatchStage.DispatchParsed(packet, frame.meta, &parsed) {
+			if !skipDispatch && !e.hasLocalEndpoint(&parsed) && e.dispatchStage.DispatchParsed(packet, frame.meta, &parsed) {
 				return
 			}
 		}
@@ -700,7 +707,7 @@ func (e *goEngine) processFrame(frame *goFrame) {
 		}
 		return
 	}
-	e.processParsed(frame.buffer, frame.meta, &parsed)
+	e.processParsedWithDispatch(frame.buffer, frame.meta, &parsed, skipDispatch, verdict)
 }
 
 func (e *goEngine) hasLocalEndpoint(parsed *forwardPacket) bool {
@@ -721,6 +728,10 @@ func (e *goEngine) hasLocalEndpoint(parsed *forwardPacket) bool {
 }
 
 func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *forwardPacket) {
+	e.processParsedWithDispatch(buffer, meta, parsed, false, FlowVerdict{})
+}
+
+func (e *goEngine) processParsedWithDispatch(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *forwardPacket, skipDispatch bool, verdict FlowVerdict) {
 	if parsed.protocol == uint8(header.UDPProtocolNumber) {
 		udp := header.UDP(parsed.transport)
 		if !udp.IsValid(len(udp)) {
@@ -769,7 +780,9 @@ func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, pars
 		e.demuxL4(buffer, meta, parsed)
 		return
 	}
-	if e.dispatchStage != nil && e.dispatchStage.DispatchParsed(packet, meta, parsed) {
+	if skipDispatch {
+		parsed.verdict = verdict
+	} else if e.dispatchStage != nil && e.dispatchStage.DispatchParsed(packet, meta, parsed) {
 		return
 	}
 	if establishedTCP && len(e.stack.engines) > 1 {
