@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -17,6 +18,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/shell"
+	"github.com/sagernet/sing/common/x/list"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -43,6 +45,10 @@ type NativeTun struct {
 	closed              bool
 	options             Options
 	routes              []darwinRoute
+	skippedRoutes       []netip.Prefix
+	unmatchedRoutes     []netip.Prefix
+	routeAccess         sync.Mutex
+	networkCallback     *list.Element[NetworkUpdateCallback]
 	sendMsgX            bool
 }
 
@@ -168,10 +174,23 @@ func (t *NativeTun) Start() error {
 		return nil
 	}
 	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
-	return t.updateRoutes()
+	err := t.updateRoutes()
+	if err != nil {
+		return err
+	}
+	if t.options.NetworkMonitor != nil {
+		t.networkCallback = t.options.NetworkMonitor.RegisterCallback(t.retrySkippedRoutes)
+	}
+	return nil
 }
 
 func (t *NativeTun) Close() error {
+	if t.networkCallback != nil {
+		t.options.NetworkMonitor.UnregisterCallback(t.networkCallback)
+	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	t.skippedRoutes = nil
 	t.stopFd.Stop()
 	t.readAccess.Lock()
 	defer t.readAccess.Unlock()
@@ -506,12 +525,77 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return nil
 	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
 	err := updateAddresses(&t.options, &tunOptions)
 	if err != nil {
 		return err
 	}
 	t.options = tunOptions
 	return t.updateRoutes()
+}
+
+func (t *NativeTun) retrySkippedRoutes() {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if len(t.skippedRoutes) == 0 {
+		return
+	}
+	routes, err := unscopedRoutes()
+	if err == nil {
+		t.unmatchedRoutes = common.Filter(t.unmatchedRoutes, func(destination netip.Prefix) bool {
+			return !routes[destination]
+		})
+		freed := common.Filter(t.skippedRoutes, func(destination netip.Prefix) bool {
+			return !routes[destination] && !slices.Contains(t.unmatchedRoutes, destination)
+		})
+		if len(freed) == 0 {
+			return
+		}
+		err = t.updateRoutes()
+		t.unmatchedRoutes = append(t.unmatchedRoutes, common.Filter(freed, func(destination netip.Prefix) bool {
+			return slices.Contains(t.skippedRoutes, destination)
+		})...)
+	}
+	if err != nil && t.options.Logger != nil {
+		t.options.Logger.Error(E.Cause(err, "retry skipped routes"))
+	}
+}
+
+func unscopedRoutes() (map[netip.Prefix]bool, error) {
+	ribMessage, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return nil, E.Cause(err, "fetch routes")
+	}
+	routeMessages, err := route.ParseRIB(route.RIBTypeRoute, ribMessage)
+	if err != nil {
+		return nil, E.Cause(err, "parse routes")
+	}
+	routes := make(map[netip.Prefix]bool)
+	for _, rawRouteMessage := range routeMessages {
+		routeMessage, isRouteMessage := rawRouteMessage.(*route.RouteMessage)
+		if !isRouteMessage || routeMessage.Flags&unix.RTF_IFSCOPE != 0 || len(routeMessage.Addrs) <= unix.RTAX_NETMASK {
+			continue
+		}
+		var destination netip.Addr
+		switch address := routeMessage.Addrs[unix.RTAX_DST].(type) {
+		case *route.Inet4Addr:
+			destination = netip.AddrFrom4(address.IP)
+		case *route.Inet6Addr:
+			destination = netip.AddrFrom16(address.IP)
+		default:
+			continue
+		}
+		bits := destination.BitLen()
+		switch mask := routeMessage.Addrs[unix.RTAX_NETMASK].(type) {
+		case *route.Inet4Addr:
+			bits, _ = net.IPMask(mask.IP[:]).Size()
+		case *route.Inet6Addr:
+			bits, _ = net.IPMask(mask.IP[:]).Size()
+		}
+		routes[netip.PrefixFrom(destination, bits)] = true
+	}
+	return routes, nil
 }
 
 func (t *NativeTun) updateRoutes() error {
@@ -522,20 +606,29 @@ func (t *NativeTun) updateRoutes() error {
 	if err != nil {
 		return err
 	}
+	interfaceRanges, err := t.options.BuildInterfaceRouteRanges()
+	if err != nil {
+		return err
+	}
 	var routes []darwinRoute
-	if len(routeRanges) > 0 {
+	if len(routeRanges) > 0 || len(interfaceRanges) > 0 {
 		tunInterface, err := net.InterfaceByName(t.options.Name)
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-		routes = common.Map(common.Uniq(routeRanges), func(destination netip.Prefix) darwinRoute {
+		routeOptions := t.options.autoRouteOptions()
+		gateway4, gateway6 := routeOptions.Inet4GatewayAddr(), routeOptions.Inet6GatewayAddr()
+		routes = common.Map(routeRanges, func(destination netip.Prefix) darwinRoute {
 			gateway := gateway4
 			if destination.Addr().Is6() {
 				gateway = gateway6
 			}
 			return darwinRoute{destination: destination, gateway: gateway, interfaceIndex: tunInterface.Index, scoped: t.options.InterfaceScope}
 		})
+		for _, destination := range interfaceRanges {
+			routes = append(routes, darwinRoute{destination: destination, interfaceIndex: tunInterface.Index})
+		}
+		routes = common.Uniq(routes)
 	}
 	removed := difference(t.routes, routes)
 	added := difference(routes, t.routes)
@@ -544,9 +637,17 @@ func (t *NativeTun) updateRoutes() error {
 		return err
 	}
 	t.routes = difference(t.routes, removed)
+	var skipped []netip.Prefix
 	for _, entry := range added {
 		err = entry.exec(unix.RTM_ADD)
 		if errors.Is(err, unix.EEXIST) {
+			if !entry.gateway.IsValid() {
+				if t.options.Logger != nil && !slices.Contains(t.skippedRoutes, entry.destination) {
+					t.options.Logger.Warn("skip route ", entry.destination, ": already routed by another interface")
+				}
+				skipped = append(skipped, entry.destination)
+				continue
+			}
 			err = entry.exec(unix.RTM_DELETE)
 			if err != nil {
 				return E.Cause(err, "remove existing route: ", entry.destination)
@@ -558,6 +659,7 @@ func (t *NativeTun) updateRoutes() error {
 		}
 		t.routes = append(t.routes, entry)
 	}
+	t.skippedRoutes = skipped
 	if len(removed)+len(added) > 0 {
 		flushDNSCache()
 	}
@@ -599,7 +701,7 @@ func (r darwinRoute) exec(rtmType int) error {
 		routeMessage.Flags |= unix.RTF_IFSCOPE
 		routeMessage.Index = r.interfaceIndex
 	}
-	if !r.gateway.IsUnspecified() {
+	if r.gateway.IsValid() && !r.gateway.IsUnspecified() {
 		routeMessage.Flags |= unix.RTF_GATEWAY
 		if r.gateway.Is4() {
 			routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: r.gateway.As4()}

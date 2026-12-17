@@ -77,6 +77,7 @@ type Options struct {
 	MultiQueue                            bool
 	AutoRoute                             bool
 	InterfaceScope                        bool
+	InterfaceRoute                        bool
 	Inet4Gateway                          netip.Addr
 	Inet6Gateway                          netip.Addr
 	DNSMode                               string
@@ -109,6 +110,7 @@ type Options struct {
 	ExcludeMACAddress                     []net.HardwareAddr
 	InterfaceFinder                       control.InterfaceFinder
 	InterfaceMonitor                      DefaultInterfaceMonitor
+	NetworkMonitor                        NetworkUpdateMonitor
 	FileDescriptor                        int
 	Logger                                logger.Logger
 
