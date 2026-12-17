@@ -177,7 +177,7 @@ func (g *ethernetGuest) attach(t *testing.T) *kernelStackFixture {
 				header.IPv6(frame[header.EthernetMinimumSize:]).NextHeader() == uint8(header.IPv6HopByHopOptionsExtHdrIdentifier) {
 				continue
 			}
-			err = memoryTun.WaitWritePackets([][]byte{frame})
+			err = memoryTun.WaitWriteBuffers([]*buf.Buffer{buf.As(bytes.Clone(frame))})
 			if err != nil {
 				return
 			}

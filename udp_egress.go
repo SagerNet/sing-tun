@@ -8,17 +8,17 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
 )
 
-const udpEgressBufferSize = 65535
-
-type UDPEgressPoolOptions struct {
+type UDPEgressOptions struct {
 	Logger           logger.Logger
 	Network          string
 	Control          control.Func
@@ -27,22 +27,24 @@ type UDPEgressPoolOptions struct {
 	IsExempt         func() bool
 }
 
-type UDPEgressPool struct {
-	logger               logger.Logger
-	network              string
-	control              control.Func
-	interfaceFinder      control.InterfaceFinder
-	interfaceMonitor     DefaultInterfaceMonitor
-	isExempt             func() bool
-	access               sync.Mutex
+type udpEgressConn struct {
+	options              UDPEgressOptions
+	anchor               udpEgressMember
 	port                 uint16
 	anchorInterfaceIndex int
-	receiveDone          chan struct{}
+	access               sync.Mutex
 	members              map[udpEgressSpec]*udpEgressMember
 	state                atomic.Pointer[[]*udpEgressMember]
-	packetChan           chan udpEgressPacket
-	memberReaders        sync.WaitGroup
 	finderElement        *list.Element[control.InterfaceUpdateCallback]
+	reader               udpEgressMemberReader
+	packetReader         atomic.Pointer[udpEgressReader[udpEgressPacket]]
+	readers              sync.WaitGroup
+	deadlineAccess       sync.Mutex
+	readDeadline         time.Time
+	interruptPending     bool
+	fanIn                bool
+	changed              chan struct{}
+	done                 chan struct{}
 }
 
 type udpEgressSpec struct {
@@ -54,142 +56,71 @@ type udpEgressSpec struct {
 type udpEgressMember struct {
 	prefix netip.Prefix
 	conn   *net.UDPConn
+	writer N.PacketBatchWriter
 }
 
-type udpEgressPacket struct {
-	buffer *buf.Buffer
-	source netip.AddrPort
-}
-
-func NewUDPEgressPool(options UDPEgressPoolOptions) *UDPEgressPool {
-	return &UDPEgressPool{
-		logger:               options.Logger,
-		network:              options.Network,
-		control:              options.Control,
-		interfaceFinder:      options.InterfaceFinder,
-		interfaceMonitor:     options.InterfaceMonitor,
-		isExempt:             options.IsExempt,
+func NewUDPEgressConn(anchor *net.UDPConn, options UDPEgressOptions) net.PacketConn {
+	c := &udpEgressConn{
+		options: options,
+		anchor: udpEgressMember{
+			conn:   anchor,
+			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(anchor)),
+		},
+		port:                 anchor.LocalAddr().(*net.UDPAddr).AddrPort().Port(),
 		anchorInterfaceIndex: -1,
 		members:              make(map[udpEgressSpec]*udpEgressMember),
-		packetChan:           make(chan udpEgressPacket, 128),
+		changed:              make(chan struct{}, 1),
+		done:                 make(chan struct{}),
+	}
+	if defaultInterface := options.InterfaceMonitor.DefaultInterface(); defaultInterface != nil {
+		c.anchorInterfaceIndex = defaultInterface.Index
+	}
+	c.access.Lock()
+	defer c.access.Unlock()
+	c.finderElement = options.InterfaceFinder.RegisterInterfaceUpdateCallback(c.updateInterfaces)
+	c.rebuildLocked()
+	return c
+}
+
+func (c *udpEgressConn) updateInterfaces(_ []control.Interface) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.members != nil {
+		c.rebuildLocked()
 	}
 }
 
-func (p *UDPEgressPool) Close() {
-	p.SetEgressPort(0)
-	p.access.Lock()
-	defer p.access.Unlock()
-	if p.finderElement != nil {
-		p.interfaceFinder.UnregisterInterfaceUpdateCallback(p.finderElement)
-		p.finderElement = nil
-	}
-}
-
-func (p *UDPEgressPool) SetEgressPort(port uint16) bool {
-	p.access.Lock()
-	defer p.access.Unlock()
-	if p.port == port {
-		return p.state.Load() != nil
-	}
-	if p.receiveDone != nil {
-		close(p.receiveDone)
-		p.receiveDone = nil
-	}
-	p.port = 0
-	p.state.Store(nil)
-	for spec, member := range p.members {
-		delete(p.members, spec)
-		member.conn.Close()
-	}
-	p.memberReaders.Wait()
-	for {
-		select {
-		case packet := <-p.packetChan:
-			packet.buffer.Release()
-		default:
-			goto drained
+func (c *udpEgressConn) lookup(destination netip.Addr) *udpEgressMember {
+	if members := c.state.Load(); members != nil {
+		address := destination.Unmap()
+		for _, member := range *members {
+			if member.prefix.Contains(address) {
+				return member
+			}
 		}
 	}
-drained:
-	p.anchorInterfaceIndex = -1
-	if port == 0 {
-		return false
-	}
-	p.port = port
-	defaultInterface := p.interfaceMonitor.DefaultInterface()
-	if defaultInterface != nil {
-		p.anchorInterfaceIndex = defaultInterface.Index
-	}
-	p.receiveDone = make(chan struct{})
-	if p.finderElement == nil {
-		p.finderElement = p.interfaceFinder.RegisterInterfaceUpdateCallback(func(interfaces []control.Interface) {
-			p.access.Lock()
-			defer p.access.Unlock()
-			p.rebuildLocked()
-		})
-	}
-	p.rebuildLocked()
-	return p.state.Load() != nil
+	return &c.anchor
 }
 
-func (p *UDPEgressPool) LookupEgress(destination netip.AddrPort) *net.UDPConn {
-	members := p.state.Load()
-	if members == nil {
-		return nil
-	}
-	address := destination.Addr().Unmap()
-	for _, member := range *members {
-		if member.prefix.Contains(address) {
-			return member.conn
-		}
-	}
-	return nil
-}
-
-func (p *UDPEgressPool) ReceiveEgress(buffer []byte) (int, netip.AddrPort, error) {
-	p.access.Lock()
-	receiveDone := p.receiveDone
-	p.access.Unlock()
-	if receiveDone == nil {
-		return 0, netip.AddrPort{}, net.ErrClosed
-	}
-	select {
-	case <-receiveDone:
-		return 0, netip.AddrPort{}, net.ErrClosed
-	default:
-	}
-	select {
-	case packet := <-p.packetChan:
-		copied := copy(buffer, packet.buffer.Bytes())
-		packet.buffer.Release()
-		return copied, packet.source, nil
-	case <-receiveDone:
-		return 0, netip.AddrPort{}, net.ErrClosed
-	}
-}
-
-func (p *UDPEgressPool) rebuildLocked() {
-	if p.port == 0 {
-		return
-	}
+func (c *udpEgressConn) rebuildLocked() {
 	specs := make(map[udpEgressSpec]struct{})
-	if !p.isExempt() {
-		for _, networkInterface := range p.interfaceFinder.Interfaces() {
+	if !c.options.IsExempt() {
+		for _, networkInterface := range c.options.InterfaceFinder.Interfaces() {
 			if networkInterface.Flags&net.FlagUp == 0 ||
 				networkInterface.Flags&net.FlagLoopback != 0 ||
 				networkInterface.Flags&net.FlagPointToPoint != 0 ||
 				networkInterface.Flags&net.FlagBroadcast == 0 ||
-				networkInterface.Index == p.anchorInterfaceIndex {
+				networkInterface.Index == c.anchorInterfaceIndex {
 				continue
 			}
 			for _, prefix := range networkInterface.Addresses {
 				if !prefix.Addr().IsGlobalUnicast() {
 					continue
 				}
-				if p.network == "udp4" && !prefix.Addr().Is4() {
+				if c.options.Network == "udp4" && !prefix.Addr().Is4() {
 					continue
 				}
-				if p.network == "udp6" && prefix.Addr().Is4() {
+				if c.options.Network == "udp6" && prefix.Addr().Is4() {
 					continue
 				}
 				specs[udpEgressSpec{
@@ -200,82 +131,73 @@ func (p *UDPEgressPool) rebuildLocked() {
 			}
 		}
 	}
-	for spec, member := range p.members {
+	for spec, member := range c.members {
 		_, loaded := specs[spec]
 		if loaded {
 			continue
 		}
-		delete(p.members, spec)
+		delete(c.members, spec)
 		member.conn.Close()
 	}
 	for spec := range specs {
-		_, loaded := p.members[spec]
+		_, loaded := c.members[spec]
 		if loaded {
 			continue
 		}
-		memberConn, err := p.listenMember(spec)
+		memberConn, err := c.listenMember(spec)
 		if err != nil {
-			p.logger.Warn(E.Cause(err, "listen egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
+			c.options.Logger.Warn(E.Cause(err, "listen egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
 			continue
 		}
 		member := &udpEgressMember{
 			prefix: spec.prefix.Masked(),
 			conn:   memberConn,
+			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(memberConn)),
 		}
-		p.members[spec] = member
-		p.memberReaders.Add(1)
-		go p.readMember(member, p.receiveDone)
+		c.members[spec] = member
+		if c.reader != nil {
+			c.reader.startMember(memberConn)
+		}
 	}
-	members := make([]*udpEgressMember, 0, len(p.members))
-	for _, member := range p.members {
+	members := make([]*udpEgressMember, 0, len(c.members))
+	for _, member := range c.members {
 		members = append(members, member)
 	}
 	slices.SortFunc(members, func(firstMember, secondMember *udpEgressMember) int {
 		return secondMember.prefix.Bits() - firstMember.prefix.Bits()
 	})
+	hadMembers := c.state.Load() != nil
 	if len(members) == 0 {
-		p.state.Store(nil)
+		c.state.Store(nil)
 	} else {
-		p.state.Store(&members)
+		c.state.Store(&members)
+	}
+	if c.reader != nil && hadMembers != (len(members) > 0) {
+		select {
+		case c.changed <- struct{}{}:
+		default:
+		}
+		c.interruptRead()
 	}
 }
 
-func (p *UDPEgressPool) listenMember(spec udpEgressSpec) (*net.UDPConn, error) {
+func (c *udpEgressConn) listenMember(spec udpEgressSpec) (*net.UDPConn, error) {
 	var listenConfig net.ListenConfig
 	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		listenConfig.Control = control.ReuseAddrOnly()
 	}
 	listenConfig.Control = control.Append(listenConfig.Control, control.DisableUDPNetReset())
-	listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(p.interfaceFinder, spec.interfaceName, spec.interfaceIndex))
-	listenConfig.Control = control.Append(listenConfig.Control, p.control)
+	listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(c.options.InterfaceFinder, spec.interfaceName, spec.interfaceIndex))
+	listenConfig.Control = control.Append(listenConfig.Control, c.options.Control)
 	var network string
 	if spec.prefix.Addr().Is4() {
 		network = "udp4"
 	} else {
 		network = "udp6"
 	}
-	packetConn, err := listenConfig.ListenPacket(context.Background(), network, netip.AddrPortFrom(spec.prefix.Addr(), p.port).String())
+	packetConn, err := listenConfig.ListenPacket(context.Background(), network, netip.AddrPortFrom(spec.prefix.Addr(), c.port).String())
 	if err != nil {
 		return nil, err
 	}
 	return packetConn.(*net.UDPConn), nil
-}
-
-func (p *UDPEgressPool) readMember(member *udpEgressMember, doneChan <-chan struct{}) {
-	defer p.memberReaders.Done()
-	for {
-		buffer := buf.NewSize(udpEgressBufferSize)
-		dataLength, source, err := member.conn.ReadFromUDPAddrPort(buffer.FreeBytes())
-		if err != nil {
-			buffer.Release()
-			return
-		}
-		buffer.Extend(dataLength)
-		select {
-		case p.packetChan <- udpEgressPacket{buffer: buffer, source: source}:
-		case <-doneChan:
-			buffer.Release()
-			return
-		}
-	}
 }

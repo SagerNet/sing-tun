@@ -3,6 +3,7 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -30,6 +31,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const OffloadOffset = virtioNetHdrLen
+
 var _ LinuxTUN = (*NativeTun)(nil)
 
 type NativeTun struct {
@@ -37,20 +40,21 @@ type NativeTun struct {
 	tunFile             *os.File
 	iovecsOutputDefault []unix.Iovec
 	interfaceCallback   *list.Element[DefaultInterfaceUpdateCallback]
+	networkCallback     *list.Element[NetworkUpdateCallback]
+	routeAccess         sync.Mutex
 	options             Options
+	skippedRoutes       []netip.Prefix
 	readAccess          sync.Mutex
 	writeAccess         sync.Mutex
 	vnetHdr             bool
 	multiQueue          bool
 	readBuffer          []byte
-	readRawConn         syscall.RawConn
+	rawConn             syscall.RawConn
 	pendingPayload      []byte
 	pendingOptions      GSOOptions
 	pendingSegment      int
 	vnetHdrWriteBuf     []byte
-	gsoToWrite          []int
-	tcpGROTable         *tcpGROTable
-	udpGROTable         *udpGROTable
+	groWriter           *groWriter
 	gro                 groDisablementFlags
 	txChecksumOffload   bool
 }
@@ -238,14 +242,14 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	readRawConn, err := t.tunFile.SyscallConn()
+	rawConn, err := t.tunFile.SyscallConn()
 	if err != nil {
 		return E.Cause(err, "enable offload: get raw conn")
 	}
-	t.readRawConn = readRawConn
+	t.rawConn = rawConn
 	t.vnetHdr = true
-	t.tcpGROTable = newTCPGROTable()
-	t.udpGROTable = newUDPGROTable()
+	t.groWriter = &groWriter{flows: make(map[groFlowKey]*groPacket, idealBatchSize)}
+	t.groWriter.writeFunc = t.groWriter.writev
 	err = setTCPOffload(t.tunFd)
 	if err != nil {
 		if !(errors.Is(err, unix.EPERM) && t.options.FileDescriptor != 0) {
@@ -274,7 +278,7 @@ func (t *NativeTun) probeTCPGRO() error {
 	totalLen := iphLen + tcphLen + segmentSize
 	bufs := make([][]byte, 2)
 	for i := range bufs {
-		bufs[i] = make([]byte, virtioNetHdrLen+totalLen, virtioNetHdrLen+(totalLen*2))
+		bufs[i] = make([]byte, virtioNetHdrLen+totalLen)
 		ipv4H := header.IPv4(bufs[i][virtioNetHdrLen:])
 		ipv4H.Encode(&header.IPv4Fields{
 			SrcAddr:  ipPort.Addr(),
@@ -393,7 +397,7 @@ func (t *NativeTun) start() error {
 	if err != nil {
 		return E.Cause(err, "build routes")
 	}
-	err = addRoutes(routes)
+	err = t.addRoutes(routes)
 	if err != nil {
 		_ = removeRoutes(routes)
 		return E.Cause(err, "set routes")
@@ -419,6 +423,9 @@ func (t *NativeTun) start() error {
 	if t.options.AutoRoute && runtime.GOOS == "android" {
 		t.interfaceCallback = t.options.InterfaceMonitor.RegisterCallback(t.routeUpdate)
 	}
+	if t.options.NetworkMonitor != nil {
+		t.networkCallback = t.options.NetworkMonitor.RegisterCallback(t.retrySkippedRoutes)
+	}
 	return nil
 }
 
@@ -426,6 +433,12 @@ func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
+	if t.networkCallback != nil {
+		t.options.NetworkMonitor.UnregisterCallback(t.networkCallback)
+	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	t.skippedRoutes = nil
 	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
@@ -565,7 +578,7 @@ func (t *NativeTun) readNonblocking(buffer []byte) (int, error) {
 		readLength int
 		readErr    error
 	)
-	controlErr := t.readRawConn.Read(func(fd uintptr) bool {
+	controlErr := t.rawConn.Read(func(fd uintptr) bool {
 		readLength, readErr = syscall.Read(int(fd), buffer)
 		return true
 	})
@@ -581,40 +594,96 @@ func (t *NativeTun) readNonblocking(buffer []byte) (int, error) {
 	return readLength, nil
 }
 
+type groWriter struct {
+	flows     map[groFlowKey]*groPacket
+	packets   [idealBatchSize]groPacket
+	iovecs    [idealBatchSize]unix.Iovec
+	writeFunc func(uintptr) bool
+	count     int
+	written   int
+	errno     syscall.Errno
+}
+
+func (w *groWriter) writev(fd uintptr) bool {
+	for {
+		n, _, errno := unix.Syscall(unix.SYS_WRITEV, fd, uintptr(unsafe.Pointer(&w.iovecs[0])), uintptr(w.count))
+		if errno == unix.EINTR {
+			continue
+		}
+		w.written, w.errno = int(n), errno
+		return errno != unix.EAGAIN
+	}
+}
+
+func (w *groWriter) writePacket(conn syscall.RawConn, packet *groPacket) (int, error) {
+	err := packet.prepareGSO()
+	if err != nil {
+		return 0, err
+	}
+	w.count = 0
+	for segment := packet; segment != nil; segment = segment.next {
+		vector := &w.iovecs[w.count]
+		vector.Base = &segment.frame[0]
+		vector.SetLen(len(segment.frame))
+		w.count++
+	}
+	err = conn.Write(w.writeFunc)
+	clear(w.iovecs[:w.count])
+	if err != nil {
+		return 0, err
+	}
+	if w.errno != 0 {
+		return 0, os.NewSyscallError("writev", w.errno)
+	}
+	if w.written != packet.length+virtioNetHdrLen {
+		return w.written, io.ErrShortWrite
+	}
+	return w.written, nil
+}
+
 func (t *NativeTun) BatchWrite(buffers [][]byte, offset int) (int, error) {
 	t.writeAccess.Lock()
-	defer func() {
-		if t.vnetHdr {
-			t.tcpGROTable.reset()
-			t.udpGROTable.reset()
+	defer t.writeAccess.Unlock()
+	if t.vnetHdr {
+		for _, b := range buffers {
+			if offset < virtioNetHdrLen || offset >= len(b) {
+				return 0, E.New("invalid offset")
+			}
 		}
-		t.writeAccess.Unlock()
-	}()
+		defer clear(t.groWriter.packets[:min(len(buffers), idealBatchSize)])
+	}
 	var (
 		errs  error
 		total int
 	)
-	t.gsoToWrite = t.gsoToWrite[:0]
-	if t.vnetHdr {
-		err := handleGRO(buffers, offset, t.tcpGROTable, t.udpGROTable, t.gro, &t.gsoToWrite)
-		if err != nil {
-			return 0, err
+	for batch := range slices.Chunk(buffers, idealBatchSize) {
+		if t.vnetHdr {
+			t.groWriter.coalesce(batch, offset, t.gro)
 		}
-		offset -= virtioNetHdrLen
-	} else {
-		for i := range buffers {
-			t.gsoToWrite = append(t.gsoToWrite, i)
-		}
-	}
-	for _, toWrite := range t.gsoToWrite {
-		n, err := t.tunFile.Write(buffers[toWrite][offset:])
-		if errors.Is(err, syscall.EBADFD) {
-			return total, os.ErrClosed
-		}
-		if err != nil {
-			errs = errors.Join(errs, err)
-		} else {
-			total += n
+		for i, b := range batch {
+			var n int
+			var err error
+			if !t.vnetHdr {
+				n, err = t.tunFile.Write(b[offset:])
+			} else {
+				packet := &t.groWriter.packets[i]
+				if packet.length == 0 {
+					continue
+				}
+				if packet.next == nil {
+					n, err = t.tunFile.Write(packet.frame)
+				} else {
+					n, err = t.groWriter.writePacket(t.rawConn, packet)
+				}
+			}
+			if errors.Is(err, syscall.EBADFD) {
+				return total, os.ErrClosed
+			}
+			if err != nil {
+				errs = errors.Join(errs, err)
+			} else {
+				total += n
+			}
 		}
 	}
 	return total, errs
@@ -638,7 +707,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 	previous := t.tunFile
 	t.tunFd = duplicated
 	t.tunFile = newUnpolledFile(duplicated, "tun")
-	t.readRawConn, err = t.tunFile.SyscallConn()
+	t.rawConn, err = t.tunFile.SyscallConn()
 	return E.Errors(err, previous.Close())
 }
 
@@ -696,6 +765,8 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 	if tunOptions.IPRoute2TableIndex == 0 {
 		tunOptions.IPRoute2TableIndex = t.options.IPRoute2TableIndex
 	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
 	return runInNetworkNamespace(t.options.NetNs, func() error {
 		tunLink, err := netlink.LinkByName(t.options.Name)
 		if err != nil {
@@ -730,12 +801,14 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 		}
 		if refreshRoutes {
 			// Removing the last IPv4 address also drops the interface's IPv4 routes, including those in policy routing tables.
-			oldRoutes, err = installedRoutes(tunLink, tunOptions.IPRoute2TableIndex)
+			oldRoutes, err = installedRoutes(tunLink)
 			if err != nil {
 				return err
 			}
 		}
-		err = addRoutes(difference(routes, oldRoutes))
+		err = t.addRoutes(slices.Concat(difference(routes, oldRoutes), common.Filter(routes, func(route linuxRoute) bool {
+			return route.table == unix.RT_TABLE_MAIN
+		})))
 		if err != nil {
 			return err
 		}
@@ -748,6 +821,7 @@ type linuxRoute struct {
 	gateway     netip.Addr
 	linkIndex   int
 	table       int
+	scope       netlink.Scope
 }
 
 func (r linuxRoute) netlinkRoute() *netlink.Route {
@@ -756,11 +830,12 @@ func (r linuxRoute) netlinkRoute() *netlink.Route {
 		Gw:        r.gateway.AsSlice(),
 		LinkIndex: r.linkIndex,
 		Table:     r.table,
+		Scope:     r.scope,
 	}
 }
 
-func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
-	filter := &netlink.Route{Table: table, LinkIndex: tunLink.Attrs().Index}
+func installedRoutes(tunLink netlink.Link) ([]linuxRoute, error) {
+	filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC, LinkIndex: tunLink.Attrs().Index}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
 	if err != nil {
 		return nil, E.Cause(err, "list routes")
@@ -771,11 +846,16 @@ func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
 		}
 		destination, _ := netipx.FromStdIPNet(it.Dst)
 		gateway, _ := netipx.FromStdIP(it.Gw)
-		return linuxRoute{destination: destination, gateway: gateway, linkIndex: it.LinkIndex, table: it.Table}
+		return linuxRoute{destination: destination, gateway: gateway, linkIndex: it.LinkIndex, table: it.Table, scope: it.Scope}
 	}), nil
 }
 
 func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
+	interfaceRanges, err := o.BuildInterfaceRouteRanges()
+	if err != nil {
+		return nil, E.Cause(err, "build interface route ranges")
+	}
+	o = o.autoRouteOptions()
 	routeRanges, err := o.BuildAutoRouteRanges(false)
 	if err != nil {
 		return nil, E.Cause(err, "build auto route ranges")
@@ -807,7 +887,7 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 		}
 	}
 	gateway4, gateway6 := o.Inet4GatewayAddr(), o.Inet6GatewayAddr()
-	return common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
+	routes := common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
 		gateway := gateway4
 		if it.Addr().Is6() {
 			gateway = gateway6
@@ -816,7 +896,15 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 			gateway = netip.Addr{}
 		}
 		return linuxRoute{destination: it, gateway: gateway, linkIndex: tunLink.Attrs().Index, table: o.IPRoute2TableIndex}
-	}), nil
+	})
+	for _, destination := range common.Uniq(interfaceRanges) {
+		route := linuxRoute{destination: destination, linkIndex: tunLink.Attrs().Index, table: unix.RT_TABLE_MAIN}
+		if destination.Addr().Is4() {
+			route.scope = netlink.SCOPE_LINK
+		}
+		routes = append(routes, route)
+	}
+	return routes, nil
 }
 
 func nextIndex6() int {
@@ -1258,20 +1346,91 @@ func (o *Options) rules() []*netlink.Rule {
 	return rules
 }
 
-func addRoutes(routes []linuxRoute) error {
+func (t *NativeTun) retrySkippedRoutes() {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if len(t.skippedRoutes) == 0 {
+		return
+	}
+	err := runInNetworkNamespace(t.options.NetNs, func() error {
+		tunLink, err := netlink.LinkByName(t.options.Name)
+		if err != nil {
+			return E.Cause(err, "find tun interface")
+		}
+		routes, err := t.options.routes(tunLink)
+		if err != nil {
+			return err
+		}
+		return t.addRoutes(common.Filter(routes, func(route linuxRoute) bool {
+			return route.table == unix.RT_TABLE_MAIN
+		}))
+	})
+	if err != nil && t.options.Logger != nil {
+		t.options.Logger.Error(E.Cause(err, "retry skipped routes"))
+	}
+}
+
+func (t *NativeTun) addRoutes(routes []linuxRoute) error {
+	var (
+		mainRoutes map[netip.Prefix][]int
+		skipped    []netip.Prefix
+	)
 	for _, route := range routes {
+		if route.table == unix.RT_TABLE_MAIN {
+			if mainRoutes == nil {
+				var err error
+				mainRoutes, err = listMainRoutes()
+				if err != nil {
+					return err
+				}
+			}
+			links := mainRoutes[route.destination]
+			if slices.Contains(links, route.linkIndex) {
+				continue
+			}
+			if len(links) > 0 {
+				if t.options.Logger != nil && !slices.Contains(t.skippedRoutes, route.destination) && !slices.Contains(skipped, route.destination) {
+					t.options.Logger.Warn("skip route ", route.destination, ": already routed by another interface")
+				}
+				skipped = append(skipped, route.destination)
+				continue
+			}
+		}
 		err := netlink.RouteAdd(route.netlinkRoute())
 		if err != nil {
 			return E.Cause(err, "add route ", route.destination)
 		}
+		if mainRoutes != nil && route.table == unix.RT_TABLE_MAIN {
+			mainRoutes[route.destination] = append(mainRoutes[route.destination], route.linkIndex)
+		}
 	}
+	t.skippedRoutes = skipped
 	return nil
+}
+
+func listMainRoutes() (map[netip.Prefix][]int, error) {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return nil, E.Cause(err, "list main routes")
+	}
+	mainRoutes := make(map[netip.Prefix][]int, len(routes))
+	for _, route := range routes {
+		if route.Dst == nil {
+			route.Dst = defaultDestination(route.Family)
+		}
+		destination, _ := netipx.FromStdIPNet(route.Dst)
+		mainRoutes[destination] = append(mainRoutes[destination], route.LinkIndex)
+	}
+	return mainRoutes, nil
 }
 
 func removeRoutes(routes []linuxRoute) error {
 	var err error
 	for _, route := range routes {
 		deleteErr := netlink.RouteDel(route.netlinkRoute())
+		if route.table == unix.RT_TABLE_MAIN && errors.Is(deleteErr, unix.ESRCH) {
+			continue
+		}
 		if deleteErr != nil {
 			err = E.Errors(err, E.Cause(deleteErr, "delete route ", route.destination))
 		}

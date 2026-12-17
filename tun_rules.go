@@ -108,6 +108,7 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 const autoRouteUseSubRanges = runtime.GOOS == "darwin"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
+	o = o.autoRouteOptions()
 	var routeRanges []netip.Prefix
 	if len(o.Inet4Address) > 0 {
 		var inet4Ranges []netip.Prefix
@@ -216,4 +217,29 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 	}
 	return routeRanges, nil
+}
+
+func (o *Options) BuildInterfaceRouteRanges() ([]netip.Prefix, error) {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return nil, nil
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.InterfaceScope = false
+	return options.BuildAutoRouteRanges(false)
+}
+
+func (o *Options) autoRouteOptions() *Options {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return o
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.Inet4RouteAddress = nil
+	options.Inet6RouteAddress = nil
+	options.Inet4RouteExcludeAddress = nil
+	options.Inet6RouteExcludeAddress = nil
+	options.Inet4Gateway = netip.Addr{}
+	options.Inet6Gateway = netip.Addr{}
+	return &options
 }

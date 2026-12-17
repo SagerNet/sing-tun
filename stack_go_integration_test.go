@@ -257,7 +257,7 @@ func (b *memoryBridge) pumpInbound() {
 		if observer != nil {
 			observer(storage[PacketOffset:n])
 		}
-		_, err = b.memoryTun.WritePackets([][]byte{storage[PacketOffset:n]})
+		err = b.memoryTun.WriteBuffers([]*buf.Buffer{buf.As(bytes.Clone(storage[PacketOffset:n]))})
 		if err != nil {
 			return
 		}
