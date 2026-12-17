@@ -136,6 +136,9 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				inet4Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0)}
 			}
 		} else if runtime.GOOS == "darwin" {
+			if o.InterfaceScope {
+				inet4Ranges = append(inet4Ranges, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+			}
 			for _, address := range o.Inet4Address {
 				if address.Bits() < 32 {
 					inet4Ranges = append(inet4Ranges, address.Masked())
@@ -186,6 +189,9 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				inet6Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv6Unspecified(), 0)}
 			}
 		} else if runtime.GOOS == "darwin" {
+			if o.InterfaceScope {
+				inet6Ranges = append(inet6Ranges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+			}
 			for _, address := range o.Inet6Address {
 				if address.Bits() < 128 {
 					inet6Ranges = append(inet6Ranges, address.Masked())

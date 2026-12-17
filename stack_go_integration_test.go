@@ -82,7 +82,6 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		upstreamSocketBuffer: config.upstreamSocketBuffer,
 		handshake:            config.handshake,
 		options: Options{
-			Name:                      fmt.Sprintf("gotest%d", index),
 			MTU:                       config.mtu,
 			GSO:                       config.gso,
 			MultiQueue:                config.multiQueue,
@@ -96,8 +95,8 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 	if fixture.dialer.Timeout == 0 {
 		fixture.dialer.Timeout = 3 * time.Second
 	}
-	if runtime.GOOS == "darwin" {
-		fixture.options.Name = fmt.Sprintf("utun%d", 200+index)
+	if runtime.GOOS != "darwin" {
+		fixture.options.Name = fmt.Sprintf("gotest%d", index)
 	}
 	if config.prepare != nil {
 		config.prepare(t, &fixture.options)
@@ -107,6 +106,10 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { device.Close() })
+	fixture.options.Name, err = device.Name()
+	if err != nil {
+		t.Fatal(err)
+	}
 	configureKernelInterface(t, device, fixture.options)
 	if config.configure != nil {
 		config.configure(t, fixture.options)
