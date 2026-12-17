@@ -22,7 +22,6 @@ func TestIsClosed(t *testing.T) {
 	destination, err := ping.ConnectDestination(context.Background(), logger.NOP(), nil, netip.MustParseAddr("1.1.1.1"), nil, 30*time.Second)
 	require.NoError(t, err)
 	defer destination.Close()
-	time.Sleep(1 * time.Second)
 	require.False(t, destination.IsClosed())
 	destination.Close()
 	require.True(t, destination.IsClosed())
@@ -72,7 +71,7 @@ func buildEchoRequest(source, destination netip.Addr, identifier, sequence uint1
 func TestDestinationIdleExpiry(t *testing.T) {
 	loopback := netip.MustParseAddr("127.0.0.1")
 	writer := &channelWriter{packets: make(chan []byte, 16)}
-	destination, err := ping.ConnectDestination(context.Background(), logger.NOP(), nil, loopback, writer, time.Second)
+	destination, err := ping.ConnectDestination(context.Background(), logger.NOP(), nil, loopback, writer, 150*time.Millisecond)
 	if errors.Is(err, os.ErrPermission) {
 		t.SkipNow()
 	}
@@ -103,7 +102,7 @@ func TestDestinationIdleExpiry(t *testing.T) {
 		if destination.IsClosed() {
 			return
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("flow not closed after idle timeout despite unrelated ICMP traffic")
 }
