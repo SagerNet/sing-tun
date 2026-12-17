@@ -730,7 +730,7 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 		}
 		if refreshRoutes {
 			// Removing the last IPv4 address also drops the interface's IPv4 routes, including those in policy routing tables.
-			oldRoutes, err = installedRoutes(tunLink, tunOptions.IPRoute2TableIndex)
+			oldRoutes, err = installedRoutes(tunLink)
 			if err != nil {
 				return err
 			}
@@ -751,16 +751,20 @@ type linuxRoute struct {
 }
 
 func (r linuxRoute) netlinkRoute() *netlink.Route {
-	return &netlink.Route{
+	route := &netlink.Route{
 		Dst:       prefixToIPNet(r.destination),
 		Gw:        r.gateway.AsSlice(),
 		LinkIndex: r.linkIndex,
 		Table:     r.table,
 	}
+	if r.table == unix.RT_TABLE_MAIN && r.destination.Addr().Is4() && !r.gateway.IsValid() {
+		route.Scope = netlink.SCOPE_LINK
+	}
+	return route
 }
 
-func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
-	filter := &netlink.Route{Table: table, LinkIndex: tunLink.Attrs().Index}
+func installedRoutes(tunLink netlink.Link) ([]linuxRoute, error) {
+	filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC, LinkIndex: tunLink.Attrs().Index}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
 	if err != nil {
 		return nil, E.Cause(err, "list routes")
@@ -807,7 +811,7 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 		}
 	}
 	gateway4, gateway6 := o.Inet4GatewayAddr(), o.Inet6GatewayAddr()
-	return common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
+	routes := common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
 		gateway := gateway4
 		if it.Addr().Is6() {
 			gateway = gateway6
@@ -816,7 +820,11 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 			gateway = netip.Addr{}
 		}
 		return linuxRoute{destination: it, gateway: gateway, linkIndex: tunLink.Attrs().Index, table: o.IPRoute2TableIndex}
-	}), nil
+	})
+	for _, destination := range common.Uniq(o.InterfaceRoutes) {
+		routes = append(routes, linuxRoute{destination: destination, linkIndex: tunLink.Attrs().Index, table: unix.RT_TABLE_MAIN})
+	}
+	return routes, nil
 }
 
 func nextIndex6() int {
