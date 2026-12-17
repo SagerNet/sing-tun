@@ -3,11 +3,13 @@ package tun
 import (
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type UDPEgressConn struct {
@@ -65,6 +67,14 @@ func (c *UDPEgressConn) read(readPacket func([]byte) (int, netip.AddrPort, error
 	}
 }
 
+func (c *UDPEgressConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
+	n, source, err := c.ReadFromUDPAddrPort(buffer)
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(source), nil
+}
+
 func (c *UDPEgressConn) ReadFromUDPAddrPort(buffer []byte) (int, netip.AddrPort, error) {
 	select {
 	case packet := <-c.packetChan:
@@ -77,6 +87,14 @@ func (c *UDPEgressConn) ReadFromUDPAddrPort(buffer []byte) (int, netip.AddrPort,
 	case <-c.doneChan:
 		return 0, netip.AddrPort{}, net.ErrClosed
 	}
+}
+
+func (c *UDPEgressConn) WriteTo(buffer []byte, addr net.Addr) (int, error) {
+	destination := M.SocksaddrFromNet(addr)
+	if !destination.IsIP() {
+		return 0, E.Cause(os.ErrInvalid, "invalid UDP destination: ", addr)
+	}
+	return c.WriteToUDPAddrPort(buffer, destination.AddrPort())
 }
 
 func (c *UDPEgressConn) WriteToUDPAddrPort(buffer []byte, destination netip.AddrPort) (int, error) {
