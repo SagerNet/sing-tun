@@ -559,6 +559,7 @@ func (p *kernelPacketIO) wait(timeout time.Duration, events []goSocketEvent) (bo
 }
 
 func (a *kernelPacketAllocator) prepareStack(stack *Go) {
+	stack.profile.readBufferIdle = 5 * time.Millisecond
 	a.idleTimeout = stack.profile.readBufferIdle
 	queues := stack.queueFactory
 	stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
@@ -751,7 +752,6 @@ func TestGoKernelPacketBatchIdle(t *testing.T) {
 							if conn.isClosed() {
 								scenarioTest.Fatal("idle test closed the UDP session")
 							}
-							time.Sleep(10 * time.Millisecond)
 						}
 					})
 				}

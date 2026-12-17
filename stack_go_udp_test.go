@@ -3,10 +3,8 @@ package tun
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,22 +140,31 @@ func TestGoUDPReceiveBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal("receive burst did not finish:", err)
 			}
-			socket.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			socket.SetReadDeadline(time.Now().Add(time.Second))
+			marker := netip.AddrPortFrom(remote.Addr(), remote.Port()+1)
 			received := 0
 			for {
 				buffer, source, readErr := socket.WaitReadPacket()
-				if errors.Is(readErr, os.ErrDeadlineExceeded) {
-					break
-				}
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
-				valid := buffer.Len() == payloadSize && source.AddrPort() == remote
+				length := buffer.Len()
 				buffer.Release()
-				if !valid {
+				if source.AddrPort() == marker {
+					break
+				}
+				if length != payloadSize || source.AddrPort() != remote {
 					t.Fatal("receive burst payload or source changed")
 				}
 				received++
+				if received == 1 {
+					markerPacket := make([]byte, len(packet))
+					goEncodeUDPPacket(markerPacket, 4, marker, local, make([]byte, payloadSize), 2)
+					_, err = device.Write(markerPacket)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			if received == 0 || received >= sent {
 				t.Fatalf("receive buffer retained %d/%d datagrams despite its small budget", received, sent)

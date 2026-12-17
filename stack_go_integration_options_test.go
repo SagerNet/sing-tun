@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -132,7 +133,7 @@ func TestGoConnKeepalive(t *testing.T) {
 	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500, memoryLink: true})
 	t.Run("vanished", func(scenario *testing.T) {
 		connectionCases(scenario, fixture, func(test *testing.T, conn *GoConn, kernel *net.TCPConn, port uint16) {
-			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 500 * time.Millisecond, Interval: 500 * time.Millisecond, Count: 2})
+			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 50 * time.Millisecond, Interval: 50 * time.Millisecond, Count: 2})
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -166,8 +167,12 @@ func TestGoConnKeepalive(t *testing.T) {
 	})
 	t.Run("answered", func(scenario *testing.T) {
 		connectionCases(scenario, fixture, func(test *testing.T, conn *GoConn, kernel *net.TCPConn, port uint16) {
-			// Avoid Linux's default 500 ms duplicate-ACK rate limit.
-			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: 2})
+			interval := 50 * time.Millisecond
+			if runtime.GOOS == "linux" {
+				// Avoid Linux's default 500 ms duplicate-ACK rate limit.
+				interval = 550 * time.Millisecond
+			}
+			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: interval, Interval: interval, Count: 2})
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -213,14 +218,21 @@ func TestGoConnNoDelay(t *testing.T) {
 				recorder := recordWire(test, fixture, port)
 				fixture.bridge.pauseInbound(true)
 				defer fixture.bridge.pauseInbound(false)
+				received := make([]byte, 6)
+				read := 0
 				for _, letter := range []byte("abcdef") {
 					_, err = conn.Write([]byte{letter})
 					if err != nil {
 						test.Fatal(err)
 					}
-					time.Sleep(20 * time.Millisecond)
+					if noDelay || read == 0 {
+						_, err = io.ReadFull(kernel, received[read:read+1])
+						if err != nil {
+							test.Fatal(err)
+						}
+						read++
+					}
 				}
-				time.Sleep(100 * time.Millisecond)
 				dataSegments := make(map[uint32]bool)
 				for _, segment := range recorder.take() {
 					if segment.outbound && segment.payload > 0 {
@@ -234,8 +246,7 @@ func TestGoConnNoDelay(t *testing.T) {
 					test.Fatalf("sent %d data segments while the first byte was unacknowledged", len(dataSegments))
 				}
 				fixture.bridge.pauseInbound(false)
-				received := make([]byte, 6)
-				_, err = io.ReadFull(kernel, received)
+				_, err = io.ReadFull(kernel, received[read:])
 				if err != nil {
 					test.Fatal(err)
 				}

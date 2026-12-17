@@ -200,10 +200,11 @@ func TestGoKernelPacketMapping(t *testing.T) {
 		queues = append(queues, true)
 	}
 	for _, multiQueue := range queues {
+		device := newKernelDevice(t, kernelStackConfig{mtu: 1500, multiQueue: multiQueue})
 		for _, mapping := range []NATMapping{NATMappingEndpointIndependent, NATMappingAddressDependent, NATMappingAddressAndPortDependent} {
 			for _, filtering := range []NATFiltering{NATFilteringEndpointIndependent, NATFilteringAddressDependent, NATFilteringAddressAndPortDependent} {
 				t.Run(fmt.Sprintf("mq=%v/mapping=%d/filtering=%d", multiQueue, mapping, filtering), func(configTest *testing.T) {
-					fixture := newKernelStackFixture(configTest, kernelStackConfig{mtu: 1500, multiQueue: multiQueue, udpMapping: mapping, udpFiltering: filtering})
+					fixture := newKernelStackFixture(configTest, kernelStackConfig{device: device, udpMapping: mapping, udpFiltering: filtering})
 					for _, ipv6 := range []bool{false, true} {
 						configTest.Run(fmt.Sprintf("ipv6=%v", ipv6), func(test *testing.T) {
 							test.Parallel()
