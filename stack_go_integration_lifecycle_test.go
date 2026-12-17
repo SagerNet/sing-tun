@@ -24,15 +24,22 @@ import (
 )
 
 func TestGoKernelHandshake(t *testing.T) {
+	decisions := make(map[uint16]func(*GoConn) error)
+	fixture := newKernelStackFixture(t, kernelStackConfig{
+		mtu:    1500,
+		dialer: net.Dialer{Timeout: 5 * time.Second},
+		handshake: func(conn *GoConn) error {
+			return decisions[conn.key.destination.Port()](conn)
+		},
+	})
 	for _, ipv6 := range []bool{false, true} {
 		for _, action := range []string{"accept", "reject", "close"} {
 			t.Run(fmt.Sprintf("ipv6=%v/action=%s", ipv6, action), func(test *testing.T) {
-				test.Parallel()
 				observed := make(chan *GoConn, 1)
 				var observe sync.Once
 				release := make(chan struct{})
 				unblock := sync.OnceFunc(func() { close(release) })
-				fixture := newKernelStackFixture(test, kernelStackConfig{mtu: 1500, dialer: net.Dialer{Timeout: 5 * time.Second}, handshake: func(conn *GoConn) error {
+				decide := func(conn *GoConn) error {
 					observe.Do(func() { observed <- conn })
 					test.Cleanup(func() { conn.Close() })
 					<-release
@@ -44,12 +51,14 @@ func TestGoKernelHandshake(t *testing.T) {
 					default:
 						return conn.HandshakeSuccess()
 					}
-				}})
+				}
 				test.Cleanup(unblock)
 				port := uint16(20000 + fixture.port.Add(1))
 				fixture.access.Lock()
+				decisions[port] = decide
 				fixture.tcp[port] = make(chan kernelAccept, 8)
 				fixture.access.Unlock()
+				test.Parallel()
 				type dialResult struct {
 					conn net.Conn
 					err  error
@@ -178,8 +187,9 @@ func TestGoKernelHalfClose(t *testing.T) {
 func TestGoKernelClose(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(previous)
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	t.Run("reset", func(scenarioTest *testing.T) {
-		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{mtu: 1500})
+		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{device: device})
 		for _, ipv6 := range []bool{false, true} {
 			client, conn := fixture.pair(scenarioTest, ipv6)
 			client.SetLinger(0)
@@ -191,7 +201,7 @@ func TestGoKernelClose(t *testing.T) {
 		}
 	})
 	t.Run("drain_after_fin", func(scenarioTest *testing.T) {
-		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{mtu: 1500})
+		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{device: device})
 		for _, ipv6 := range []bool{false, true} {
 			client, conn := fixture.pair(scenarioTest, ipv6)
 			payload := kernelPayload(32769, 41)
@@ -211,10 +221,13 @@ func TestGoKernelClose(t *testing.T) {
 			}
 		}
 	})
+	if runtime.GOOS == "linux" {
+		device = newKernelDevice(t, kernelStackConfig{mtu: 1500, multiQueue: true})
+	}
 	for _, splice := range []bool{false, true} {
 		t.Run(fmt.Sprintf("busy_shutdown/splice=%v", splice), func(scenarioTest *testing.T) {
 			fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{
-				mtu: 1500, multiQueue: runtime.GOOS == "linux",
+				device:               device,
 				upstreamSocketBuffer: 4096,
 				dialer: net.Dialer{Control: func(_, _ string, rawConn syscall.RawConn) error {
 					var optionErr error

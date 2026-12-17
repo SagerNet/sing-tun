@@ -128,7 +128,6 @@ func TestGoKernelPacketOffload(t *testing.T) {
 							}
 							kernelReadUDPSegments(scenarioTest, client, payloads)
 							allocator.waitIdle(scenarioTest)
-							time.Sleep(10 * time.Millisecond)
 						}
 					})
 				}

@@ -184,13 +184,17 @@ func (g *ethernetGuest) attach(t *testing.T) *kernelStackFixture {
 		}
 	}()
 	fixture := &kernelStackFixture{
+		kernelDevice: &kernelDevice{
+			tun:     memoryTun,
+			options: Options{MTU: 1500, Inet4Address: []netip.Prefix{ethernetGateway4}, Inet6Address: []netip.Prefix{ethernetGateway6}},
+		},
 		tcp: make(map[uint16]chan kernelAccept),
 		udp: make(map[uint16]chan N.PacketConn),
 	}
 	stack, err := NewGo(StackOptions{
 		Context:    context.Background(),
-		Tun:        memoryTun,
-		TunOptions: Options{MTU: 1500, Inet4Address: []netip.Prefix{ethernetGateway4}, Inet6Address: []netip.Prefix{ethernetGateway6}},
+		Tun:        fixture.tun,
+		TunOptions: fixture.options,
 		Handler:    fixture,
 		Logger:     logger.NOP(),
 		UDPTimeout: time.Minute,

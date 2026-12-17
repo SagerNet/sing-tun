@@ -27,6 +27,7 @@ import (
 )
 
 type kernelStackConfig struct {
+	device               *kernelDevice
 	stackFactory         func(StackOptions) (Stack, error)
 	congestion           string
 	prepareStack         func(*Go)
@@ -51,15 +52,20 @@ type kernelAccept struct {
 	err  error
 }
 
+type kernelDevice struct {
+	tun     Tun
+	options Options
+	port    atomic.Uint32
+}
+
 type kernelStackFixture struct {
+	*kernelDevice
 	stack                *Go
 	memoryTun            *MemoryTun
 	bridge               *memoryBridge
-	options              Options
 	access               sync.Mutex
 	tcp                  map[uint16]chan kernelAccept
 	udp                  map[uint16]chan N.PacketConn
-	port                 atomic.Uint32
 	dialer               net.Dialer
 	socketBuffer         int
 	upstreamSocketBuffer int
@@ -68,19 +74,13 @@ type kernelStackFixture struct {
 
 var kernelInterfaceSequence atomic.Uint32
 
-func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackFixture {
+func newKernelDevice(t *testing.T, config kernelStackConfig) *kernelDevice {
 	t.Helper()
 	index := kernelInterfaceSequence.Add(1)
 	if index >= 1<<14 {
 		t.Fatal("test interface address range exhausted")
 	}
-	fixture := &kernelStackFixture{
-		tcp:                  make(map[uint16]chan kernelAccept),
-		udp:                  make(map[uint16]chan N.PacketConn),
-		dialer:               config.dialer,
-		socketBuffer:         config.socketBuffer,
-		upstreamSocketBuffer: config.upstreamSocketBuffer,
-		handshake:            config.handshake,
+	fixture := &kernelDevice{
 		options: Options{
 			MTU:                       config.mtu,
 			GSO:                       config.gso,
@@ -91,9 +91,6 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 			EXP_MultiPendingPackets:   true,
 			Logger:                    logger.NOP(),
 		},
-	}
-	if fixture.dialer.Timeout == 0 {
-		fixture.dialer.Timeout = 3 * time.Second
 	}
 	if runtime.GOOS != "darwin" {
 		fixture.options.Name = fmt.Sprintf("gotest%d", index)
@@ -118,13 +115,35 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixture.tun = device
+	return fixture
+}
+
+func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackFixture {
+	t.Helper()
+	device := config.device
+	if device == nil {
+		device = newKernelDevice(t, config)
+	}
+	fixture := &kernelStackFixture{
+		tcp:                  make(map[uint16]chan kernelAccept),
+		udp:                  make(map[uint16]chan N.PacketConn),
+		dialer:               config.dialer,
+		socketBuffer:         config.socketBuffer,
+		upstreamSocketBuffer: config.upstreamSocketBuffer,
+		handshake:            config.handshake,
+		kernelDevice:         device,
+	}
+	if fixture.dialer.Timeout == 0 {
+		fixture.dialer.Timeout = 3 * time.Second
+	}
+	var err error
 	if config.ctx == nil {
 		config.ctx = context.Background()
 	}
-	var stackTun Tun
-	stackTun = device
+	stackTun := device.tun
 	if config.memoryLink {
-		fixture.bridge = newMemoryBridge(t, device, int(fixture.options.MTU))
+		fixture.bridge = newMemoryBridge(t, device.tun, int(fixture.options.MTU))
 		fixture.memoryTun = fixture.bridge.memoryTun
 		stackTun = fixture.memoryTun
 	}
