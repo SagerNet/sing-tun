@@ -4,6 +4,7 @@ package tun
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -144,7 +145,9 @@ func (m *defaultInterfaceMonitor) emit(defaultInterface *control.Interface, flag
 func (m *defaultInterfaceMonitor) RegisterMyInterface(interfaceName string) {
 	m.access.Lock()
 	defer m.access.Unlock()
-	m.myInterfaces = append(m.myInterfaces, interfaceName)
+	if !slices.Contains(m.myInterfaces, interfaceName) {
+		m.myInterfaces = append(m.myInterfaces, interfaceName)
+	}
 }
 
 func (m *defaultInterfaceMonitor) MyInterfaces() []string {
