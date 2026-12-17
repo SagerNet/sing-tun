@@ -178,6 +178,37 @@ func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
 }
 
 func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+	headroom := int(t.inboundHeadroom.Load())
+	rearSpace := int(t.inboundRearSpace.Load())
+	return t.enqueueInbound(len(packets), wait, func(index int) *buf.Buffer {
+		packet := packets[index]
+		if len(packet) == 0 || len(packet) > t.linkHeaderLength+memoryTunMaxPacketSize {
+			return nil
+		}
+		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
+		buffer.Resize(headroom, 0)
+		buffer.Write(packet)
+		return buffer
+	})
+}
+
+func (t *MemoryTun) WriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, false)
+}
+
+func (t *MemoryTun) WaitWriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, true)
+}
+
+func (t *MemoryTun) writeBuffers(buffers []*buf.Buffer, wait bool) error {
+	accepted, err := t.enqueueInbound(len(buffers), wait, func(index int) *buf.Buffer {
+		return buffers[index]
+	})
+	buf.ReleaseMulti(buffers[accepted:])
+	return err
+}
+
+func (t *MemoryTun) enqueueInbound(count int, wait bool, packet func(int) *buf.Buffer) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -187,14 +218,9 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		t.inboundAccess.Unlock()
 		return 0, nil
 	}
-	headroom := int(t.inboundHeadroom.Load())
-	rearSpace := int(t.inboundRearSpace.Load())
 	accepted := 0
 	notify := false
-	for _, packet := range packets {
-		if len(packet) == 0 || len(packet) > t.linkHeaderLength+memoryTunMaxPacketSize {
-			continue
-		}
+	for index := range count {
 		for wait && t.inbound.full() {
 			if notify {
 				notify = false
@@ -212,18 +238,17 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 				t.inboundAccess.Unlock()
 				return accepted, nil
 			}
-			headroom = int(t.inboundHeadroom.Load())
-			rearSpace = int(t.inboundRearSpace.Load())
 		}
 		if t.inbound.full() {
+			break
+		}
+		buffer := packet(index)
+		if buffer == nil {
 			continue
 		}
 		if t.inbound.empty() {
 			notify = true
 		}
-		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
-		buffer.Resize(headroom, 0)
-		buffer.Write(packet)
 		t.inbound.push(buffer, nil, 0)
 		accepted++
 	}

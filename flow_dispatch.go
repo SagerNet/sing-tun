@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -1248,32 +1249,54 @@ func (r *portReturn) ReturnPackets(packets [][]byte) [][]byte {
 	if r.dispatcher.closed.Load() {
 		return packets
 	}
-	output := returnOutput{returnPath: r, headroom: r.dispatcher.writeback.ReturnHeadroom()}
+	output := returnOutput{returnPath: r, headroom: r.ReturnHeadroom()}
 	now := r.dispatcher.now()
 	unconsumed := packets[:0]
 	for _, raw := range packets {
-		if len(raw) < output.headroom+header.IPv4MinimumSize {
-			unconsumed = append(unconsumed, raw)
-			continue
-		}
-		parsed, ok := parseForwardPacket(raw[output.headroom:])
-		if !ok {
-			unconsumed = append(unconsumed, raw)
-			continue
-		}
-		decision, flow, rule := r.classify(&parsed, now)
-		switch decision {
-		case returnWrite:
-			output.raw = raw
-			output.writeback = flow.owner.writeback
-			relayFlow(&output, r.dispatcher.logger, flow, rule, &parsed, raw[output.headroom:], nil, true)
-		case returnDrop:
-		default:
+		if !output.handlePacket(raw, now) {
 			unconsumed = append(unconsumed, raw)
 		}
 	}
 	output.flush()
 	return unconsumed
+}
+
+func (r *portReturn) ReturnBuffers(buffers []*buf.Buffer) []*buf.Buffer {
+	if r.dispatcher.closed.Load() {
+		return buffers
+	}
+	output := returnOutput{returnPath: r, headroom: r.ReturnHeadroom()}
+	now := r.dispatcher.now()
+	unconsumed := 0
+	for i, buffer := range buffers {
+		buffer.ExtendHeader(output.headroom)
+		if output.handlePacket(buffer.Bytes(), now) {
+			continue
+		}
+		buffer.Advance(output.headroom)
+		buffers[i], buffers[unconsumed] = buffers[unconsumed], buffer
+		unconsumed++
+	}
+	output.flush()
+	buf.ReleaseMulti(buffers[unconsumed:])
+	return buffers[:unconsumed]
+}
+
+func (o *returnOutput) handlePacket(raw []byte, now int64) bool {
+	if len(raw) < o.headroom+header.IPv4MinimumSize {
+		return false
+	}
+	parsed, ok := parseForwardPacket(raw[o.headroom:])
+	if !ok {
+		return false
+	}
+	decision, flow, rule := o.returnPath.classify(&parsed, now)
+	if decision == returnWrite {
+		o.raw = raw
+		o.writeback = flow.owner.writeback
+		relayFlow(o, o.returnPath.dispatcher.logger, flow, rule, &parsed, raw[o.headroom:], nil, true)
+	}
+	return decision != returnPass
 }
 
 func (r *portReturn) classify(parsed *forwardPacket, now int64) (returnDecision, *forwardFlow, *rewriteRule) {

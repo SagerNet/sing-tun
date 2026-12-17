@@ -38,8 +38,7 @@ type UDPEgressPool struct {
 	anchorInterfaceIndex int
 	members              map[udpEgressSpec]*udpEgressMember
 	state                atomic.Pointer[[]*udpEgressMember]
-	onMember             func(*udpEgressMember)
-	packets              *udpEgressQueue
+	queue                *udpEgressQueue
 	finderElement        *list.Element[control.InterfaceUpdateCallback]
 }
 
@@ -86,14 +85,13 @@ func (p *UDPEgressPool) SetEgressPort(port uint16) bool {
 	}
 	p.port = 0
 	p.state.Store(nil)
-	p.onMember = nil
 	for spec, member := range p.members {
 		delete(p.members, spec)
 		member.conn.Close()
 	}
-	if p.packets != nil {
-		p.packets.close()
-		p.packets = nil
+	if p.queue != nil {
+		p.queue.close()
+		p.queue = nil
 	}
 	p.anchorInterfaceIndex = -1
 	if port == 0 {
@@ -134,13 +132,6 @@ func (p *UDPEgressPool) lookup(destination netip.AddrPort) *udpEgressMember {
 		}
 	}
 	return nil
-}
-
-func (p *UDPEgressPool) attachLocked(onMember func(*udpEgressMember)) {
-	p.onMember = onMember
-	for _, member := range p.members {
-		onMember(member)
-	}
 }
 
 func (p *UDPEgressPool) rebuildLocked() {
@@ -200,7 +191,7 @@ func (p *UDPEgressPool) rebuildLocked() {
 			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(memberConn)),
 		}
 		p.members[spec] = member
-		if p.onMember != nil {
+		if p.queue != nil {
 			added = append(added, member)
 		}
 	}
@@ -217,7 +208,7 @@ func (p *UDPEgressPool) rebuildLocked() {
 		p.state.Store(&members)
 	}
 	for _, member := range added {
-		p.onMember(member)
+		p.queue.start(member.conn, false)
 	}
 }
 

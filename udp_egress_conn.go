@@ -23,15 +23,21 @@ type UDPEgressConn struct {
 }
 
 type udpEgressQueue struct {
-	packets chan udpEgressPacket
+	options N.ReadWaitOptions
+	batches chan udpEgressBatch
 	done    chan struct{}
 	readers sync.WaitGroup
 }
 
-type udpEgressPacket struct {
-	buffer *buf.Buffer
-	source netip.AddrPort
-	err    error
+type udpEgressBatch struct {
+	buffers []*buf.Buffer
+	sources []M.Socksaddr
+	err     error
+}
+
+type udpEgressReadWaiter struct {
+	*udpEgressQueue
+	conn *UDPEgressConn
 }
 
 func NewUDPEgressConn(anchor *net.UDPConn, pool *UDPEgressPool) *UDPEgressConn {
@@ -47,64 +53,72 @@ func (p *UDPEgressPool) ReceiveEgress(buffer []byte) (int, netip.AddrPort, error
 }
 
 func (p *UDPEgressPool) readFrom(anchor *net.UDPConn, buffer []byte) (int, netip.AddrPort, error) {
-	p.access.Lock()
-	if p.port == 0 {
-		p.access.Unlock()
-		return 0, netip.AddrPort{}, net.ErrClosed
+	queue := p.readQueue(anchor, N.ReadWaitOptions{MTU: 65535, BatchSize: 1})
+	buffers, sources, err := queue.WaitReadPackets()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
 	}
-	queue := p.packets
-	if queue == nil {
-		queue = &udpEgressQueue{packets: make(chan udpEgressPacket, 128), done: make(chan struct{})}
-		p.packets = queue
-		if anchor != nil {
-			queue.readers.Go(func() { queue.read(anchor, true) })
-		}
-		p.attachLocked(func(member *udpEgressMember) {
-			queue.readers.Go(func() { queue.read(member.conn, false) })
-		})
-	}
-	p.access.Unlock()
-	packet, loaded := <-queue.packets
-	if !loaded {
-		return 0, netip.AddrPort{}, net.ErrClosed
-	}
-	if packet.err != nil {
-		return 0, netip.AddrPort{}, packet.err
-	}
-	copied := copy(buffer, packet.buffer.Bytes())
-	packet.buffer.Release()
-	return copied, packet.source, nil
+	copied := copy(buffer, buffers[0].Bytes())
+	buffers[0].Release()
+	return copied, sources[0].AddrPort(), nil
 }
 
-func (q *udpEgressQueue) read(conn *net.UDPConn, anchor bool) {
-	for {
-		buffer := buf.NewSize(65535)
-		dataLength, source, err := conn.ReadFromUDPAddrPort(buffer.FreeBytes())
-		if err != nil {
-			buffer.Release()
-			if !anchor || E.IsClosed(err) {
-				return
-			}
-			buffer = nil
-		} else {
-			buffer.Extend(dataLength)
+func (p *UDPEgressPool) readQueue(anchor *net.UDPConn, options N.ReadWaitOptions) *udpEgressQueue {
+	p.access.Lock()
+	defer p.access.Unlock()
+	if p.port == 0 {
+		return nil
+	}
+	if p.queue == nil {
+		p.queue = &udpEgressQueue{
+			options: options,
+			batches: make(chan udpEgressBatch),
+			done:    make(chan struct{}),
 		}
-		select {
-		case q.packets <- udpEgressPacket{buffer: buffer, source: source, err: err}:
-		case <-q.done:
-			buffer.Release()
-			return
+		if anchor != nil {
+			p.queue.start(anchor, true)
+		}
+		for _, member := range p.members {
+			p.queue.start(member.conn, false)
 		}
 	}
+	return p.queue
+}
+
+func (q *udpEgressQueue) start(conn *net.UDPConn, anchor bool) {
+	q.readers.Go(func() {
+		reader := bufio.NewPacketBatchReadWaiter(bufio.NewPacketConn(conn))
+		reader.InitializeReadWaiter(q.options)
+		for {
+			buffers, sources, err := reader.WaitReadPackets()
+			if err != nil && (!anchor || E.IsClosed(err)) {
+				return
+			}
+			select {
+			case q.batches <- udpEgressBatch{buffers, sources, err}:
+			case <-q.done:
+				buf.ReleaseMulti(buffers)
+				return
+			}
+		}
+	})
+}
+
+func (q *udpEgressQueue) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	if q == nil {
+		return nil, nil, net.ErrClosed
+	}
+	batch, loaded := <-q.batches
+	if !loaded {
+		return nil, nil, net.ErrClosed
+	}
+	return batch.buffers, batch.sources, batch.err
 }
 
 func (q *udpEgressQueue) close() {
 	close(q.done)
 	q.readers.Wait()
-	close(q.packets)
-	for packet := range q.packets {
-		packet.buffer.Release()
-	}
+	close(q.batches)
 }
 
 func (c *UDPEgressConn) ReadFrom(buffer []byte) (int, net.Addr, error) {
@@ -128,25 +142,13 @@ func (c *UDPEgressConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	return M.SocksaddrFromNetIP(source).Unwrap(), nil
 }
 
-func (c *UDPEgressConn) ReadPacketBatches(mtu int, handle func([]N.PacketBuffer)) error {
-	var access sync.Mutex
-	deliver := func(packets []N.PacketBuffer) {
-		access.Lock()
-		handle(packets)
-		access.Unlock()
-	}
-	var readers sync.WaitGroup
-	c.pool.access.Lock()
-	c.pool.attachLocked(func(member *udpEgressMember) {
-		readers.Go(func() {
-			bufio.ReadPacketBatches(bufio.NewPacketConn(member.conn), mtu, deliver)
-		})
-	})
-	c.pool.access.Unlock()
-	err := bufio.ReadPacketBatches(bufio.NewPacketConn(c.anchor), mtu, deliver)
-	c.pool.Close()
-	readers.Wait()
-	return err
+func (c *UDPEgressConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	return &udpEgressReadWaiter{conn: c}, true
+}
+
+func (w *udpEgressReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) bool {
+	w.udpEgressQueue = w.conn.pool.readQueue(w.conn.anchor, options)
+	return false
 }
 
 func (c *UDPEgressConn) WriteTo(buffer []byte, addr net.Addr) (int, error) {
@@ -170,23 +172,20 @@ func (c *UDPEgressConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	return common.Error(c.WriteToUDPAddrPort(buffer.Bytes(), destination.AddrPort()))
 }
 
-func (c *UDPEgressConn) batchWriter(destination M.Socksaddr) N.PacketBatchWriter {
-	if member := c.pool.lookup(destination.AddrPort()); member != nil {
-		return member.writer
-	}
-	return c.writer
-}
-
-func (c *UDPEgressConn) SendPacketBatch(packets []*buf.Buffer, destination M.Socksaddr) error {
-	return bufio.SendPacketBatch(c.batchWriter(destination), packets, destination)
-}
-
 func (c *UDPEgressConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
 	var messageTooLongErr error
 	for len(buffers) > 0 {
-		writer := c.batchWriter(destinations[0])
+		destination := destinations[0]
+		member := c.pool.lookup(destination.AddrPort())
+		writer := c.writer
+		if member != nil {
+			writer = member.writer
+		}
 		count := 1
-		for count < len(buffers) && c.batchWriter(destinations[count]) == writer {
+		for count < len(buffers) {
+			if destinations[count] != destination && c.pool.lookup(destinations[count].AddrPort()) != member {
+				break
+			}
 			count++
 		}
 		err := writer.WritePacketBatch(buffers[:count], destinations[:count])

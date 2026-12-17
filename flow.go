@@ -3,6 +3,8 @@ package tun
 import (
 	"net/netip"
 	"time"
+
+	"github.com/sagernet/sing/common/buf"
 )
 
 type FlowVerdict struct {
@@ -124,4 +126,9 @@ func portCapability[T any](port any) (T, bool) {
 type Return interface {
 	ReturnHeadroom() int
 	ReturnPackets(packets [][]byte) [][]byte
+}
+
+type ReturnWithBuffers interface {
+	Return
+	ReturnBuffers(buffers []*buf.Buffer) []*buf.Buffer
 }
