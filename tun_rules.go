@@ -105,6 +105,20 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 	return ranges.Merge(uidRanges)
 }
 
+func (o *Options) SetScopedRoutes(routes []netip.Prefix) {
+	o.InterfaceScope = true
+	o.AutoRoute = runtime.GOOS == "darwin" && len(routes) > 0
+	o.Inet4RouteAddress = nil
+	o.Inet6RouteAddress = nil
+	for _, route := range routes {
+		if route.Addr().Is4() {
+			o.Inet4RouteAddress = append(o.Inet4RouteAddress, route)
+		} else {
+			o.Inet6RouteAddress = append(o.Inet6RouteAddress, route)
+		}
+	}
+}
+
 const autoRouteUseSubRanges = runtime.GOOS == "darwin"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {

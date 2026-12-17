@@ -77,6 +77,7 @@ type Options struct {
 	MultiQueue                            bool
 	AutoRoute                             bool
 	InterfaceScope                        bool
+	InterfaceRoutes                       []netip.Prefix
 	Inet4Gateway                          netip.Addr
 	Inet6Gateway                          netip.Addr
 	DNSMode                               string

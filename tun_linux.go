@@ -30,6 +30,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const OffloadOffset = virtioNetHdrLen
+
 var _ LinuxTUN = (*NativeTun)(nil)
 
 type NativeTun struct {
@@ -730,7 +732,7 @@ func (t *NativeTun) UpdateOptions(tunOptions Options) error {
 		}
 		if refreshRoutes {
 			// Removing the last IPv4 address also drops the interface's IPv4 routes, including those in policy routing tables.
-			oldRoutes, err = installedRoutes(tunLink, tunOptions.IPRoute2TableIndex)
+			oldRoutes, err = installedRoutes(tunLink)
 			if err != nil {
 				return err
 			}
@@ -748,6 +750,7 @@ type linuxRoute struct {
 	gateway     netip.Addr
 	linkIndex   int
 	table       int
+	scope       netlink.Scope
 }
 
 func (r linuxRoute) netlinkRoute() *netlink.Route {
@@ -756,11 +759,12 @@ func (r linuxRoute) netlinkRoute() *netlink.Route {
 		Gw:        r.gateway.AsSlice(),
 		LinkIndex: r.linkIndex,
 		Table:     r.table,
+		Scope:     r.scope,
 	}
 }
 
-func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
-	filter := &netlink.Route{Table: table, LinkIndex: tunLink.Attrs().Index}
+func installedRoutes(tunLink netlink.Link) ([]linuxRoute, error) {
+	filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC, LinkIndex: tunLink.Attrs().Index}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_OIF)
 	if err != nil {
 		return nil, E.Cause(err, "list routes")
@@ -771,7 +775,7 @@ func installedRoutes(tunLink netlink.Link, table int) ([]linuxRoute, error) {
 		}
 		destination, _ := netipx.FromStdIPNet(it.Dst)
 		gateway, _ := netipx.FromStdIP(it.Gw)
-		return linuxRoute{destination: destination, gateway: gateway, linkIndex: it.LinkIndex, table: it.Table}
+		return linuxRoute{destination: destination, gateway: gateway, linkIndex: it.LinkIndex, table: it.Table, scope: it.Scope}
 	}), nil
 }
 
@@ -807,7 +811,7 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 		}
 	}
 	gateway4, gateway6 := o.Inet4GatewayAddr(), o.Inet6GatewayAddr()
-	return common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
+	routes := common.Map(routeRanges, func(it netip.Prefix) linuxRoute {
 		gateway := gateway4
 		if it.Addr().Is6() {
 			gateway = gateway6
@@ -816,7 +820,15 @@ func (o *Options) routes(tunLink netlink.Link) ([]linuxRoute, error) {
 			gateway = netip.Addr{}
 		}
 		return linuxRoute{destination: it, gateway: gateway, linkIndex: tunLink.Attrs().Index, table: o.IPRoute2TableIndex}
-	}), nil
+	})
+	for _, destination := range common.Uniq(o.InterfaceRoutes) {
+		route := linuxRoute{destination: destination, linkIndex: tunLink.Attrs().Index, table: unix.RT_TABLE_MAIN}
+		if destination.Addr().Is4() {
+			route.scope = netlink.SCOPE_LINK
+		}
+		routes = append(routes, route)
+	}
+	return routes, nil
 }
 
 func nextIndex6() int {

@@ -169,15 +169,29 @@ func (t *MemoryTun) Write(p []byte) (int, error) {
 }
 
 func (t *MemoryTun) WritePackets(packets [][]byte) (int, error) {
-	return t.writePackets(packets, false)
+	return t.enqueueInbound(packets, nil, false)
 }
 
 func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
-	_, err := t.writePackets(packets, true)
+	_, err := t.enqueueInbound(packets, nil, true)
 	return err
 }
 
-func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+func (t *MemoryTun) WriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, false)
+}
+
+func (t *MemoryTun) WaitWriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, true)
+}
+
+func (t *MemoryTun) writeBuffers(buffers []*buf.Buffer, wait bool) error {
+	accepted, err := t.enqueueInbound(nil, buffers, wait)
+	buf.ReleaseMulti(buffers[accepted:])
+	return err
+}
+
+func (t *MemoryTun) enqueueInbound(packets [][]byte, buffers []*buf.Buffer, wait bool) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -187,12 +201,17 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		t.inboundAccess.Unlock()
 		return 0, nil
 	}
-	headroom := int(t.inboundHeadroom.Load())
-	rearSpace := int(t.inboundRearSpace.Load())
+	count := len(buffers)
+	var headroom, rearSpace int
+	if packets != nil {
+		count = len(packets)
+		headroom = int(t.inboundHeadroom.Load())
+		rearSpace = int(t.inboundRearSpace.Load())
+	}
 	accepted := 0
 	notify := false
-	for _, packet := range packets {
-		if len(packet) == 0 || len(packet) > t.linkHeaderLength+memoryTunMaxPacketSize {
+	for index := range count {
+		if packets != nil && (len(packets[index]) == 0 || len(packets[index]) > t.linkHeaderLength+memoryTunMaxPacketSize) {
 			continue
 		}
 		for wait && t.inbound.full() {
@@ -212,18 +231,29 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 				t.inboundAccess.Unlock()
 				return accepted, nil
 			}
-			headroom = int(t.inboundHeadroom.Load())
-			rearSpace = int(t.inboundRearSpace.Load())
+			if packets != nil {
+				headroom = int(t.inboundHeadroom.Load())
+				rearSpace = int(t.inboundRearSpace.Load())
+			}
 		}
 		if t.inbound.full() {
-			continue
+			break
+		}
+		var buffer *buf.Buffer
+		if packets != nil {
+			packet := packets[index]
+			buffer = buf.NewSize(headroom + len(packet) + rearSpace)
+			buffer.Resize(headroom, 0)
+			buffer.Write(packet)
+		} else {
+			buffer = buffers[index]
+			if buffer == nil {
+				continue
+			}
 		}
 		if t.inbound.empty() {
 			notify = true
 		}
-		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
-		buffer.Resize(headroom, 0)
-		buffer.Write(packet)
 		t.inbound.push(buffer, nil, 0)
 		accepted++
 	}

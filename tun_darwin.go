@@ -523,19 +523,23 @@ func (t *NativeTun) updateRoutes() error {
 		return err
 	}
 	var routes []darwinRoute
-	if len(routeRanges) > 0 {
+	if len(routeRanges) > 0 || len(t.options.InterfaceRoutes) > 0 {
 		tunInterface, err := net.InterfaceByName(t.options.Name)
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
 		gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-		routes = common.Map(common.Uniq(routeRanges), func(destination netip.Prefix) darwinRoute {
+		routes = common.Map(routeRanges, func(destination netip.Prefix) darwinRoute {
 			gateway := gateway4
 			if destination.Addr().Is6() {
 				gateway = gateway6
 			}
 			return darwinRoute{destination: destination, gateway: gateway, interfaceIndex: tunInterface.Index, scoped: t.options.InterfaceScope}
 		})
+		for _, destination := range t.options.InterfaceRoutes {
+			routes = append(routes, darwinRoute{destination: destination, interfaceIndex: tunInterface.Index})
+		}
+		routes = common.Uniq(routes)
 	}
 	removed := difference(t.routes, routes)
 	added := difference(routes, t.routes)
@@ -546,7 +550,7 @@ func (t *NativeTun) updateRoutes() error {
 	t.routes = difference(t.routes, removed)
 	for _, entry := range added {
 		err = entry.exec(unix.RTM_ADD)
-		if errors.Is(err, unix.EEXIST) {
+		if entry.gateway.IsValid() && errors.Is(err, unix.EEXIST) {
 			err = entry.exec(unix.RTM_DELETE)
 			if err != nil {
 				return E.Cause(err, "remove existing route: ", entry.destination)
@@ -599,7 +603,7 @@ func (r darwinRoute) exec(rtmType int) error {
 		routeMessage.Flags |= unix.RTF_IFSCOPE
 		routeMessage.Index = r.interfaceIndex
 	}
-	if !r.gateway.IsUnspecified() {
+	if r.gateway.IsValid() && !r.gateway.IsUnspecified() {
 		routeMessage.Flags |= unix.RTF_GATEWAY
 		if r.gateway.Is4() {
 			routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: r.gateway.As4()}
