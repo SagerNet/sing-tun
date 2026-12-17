@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -389,6 +390,10 @@ func (o *goWindowsIO) mtu() int {
 	return o.stack.mtu
 }
 
+func (o *goWindowsIO) pathMTU(destination netip.Addr) int {
+	return o.mtu()
+}
+
 func (o *goWindowsIO) supportsSockets() bool {
 	return true
 }
@@ -499,7 +504,7 @@ func (o *goWindowsIO) finishClose() {
 }
 
 func (o *goWindowsIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
-	return o.writePacket(packet, meta)
+	return o.stack.writeDeviceDatagram(o, packet, meta)
 }
 
 func (o *goWindowsIO) transmitBacklogBelowBatch(conn *GoConn) bool {

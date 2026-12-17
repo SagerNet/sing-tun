@@ -510,32 +510,14 @@ func (w *GoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.
 
 func (w *GoPacketConn) transmit(buffer *buf.Buffer, destination M.Socksaddr) error {
 	payload := buffer.Bytes()
-	mtu := w.platformIO.mtu()
-	fragmented := w.templateLength+len(payload) > mtu
-	meta, err := w.preparePacketHeader(buffer.ExtendHeader(w.templateLength), payload, destination, !fragmented && w.platformIO.transmitChecksumOffload())
+	meta, err := w.preparePacketHeader(buffer.ExtendHeader(w.templateLength), payload, destination, w.platformIO.transmitChecksumOffload())
 	if err != nil {
 		if w.ipVersion == 4 && destination.IsIPv6() {
 			return E.New("send IPv6 packet to IPv4 connection")
 		}
 		return goIgnoreDropped(err)
 	}
-	packet := buffer.Bytes()
-	if !fragmented {
-		return goIgnoreDropped(w.platformIO.writeDatagram(packet, meta))
-	}
-	return goWriteFragmented(w.platformIO, &w.engine.stack.fragmentIdentification, packet, mtu)
-}
-
-func goWriteFragmented(platformIO goPlatformIO, identification *atomic.Uint32, packet []byte, mtu int) error {
-	fragments, fragmentsBuilt := goFragmentPacket(identification, packet, mtu)
-	if !fragmentsBuilt {
-		return nil
-	}
-	var writeErr error
-	for _, fragment := range fragments {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(fragment, ForwardFrameMeta{})))
-	}
-	return writeErr
+	return goIgnoreDropped(w.platformIO.writeDatagram(buffer.Bytes(), meta))
 }
 
 func goFragmentPacket(identification *atomic.Uint32, packet []byte, mtu int) ([][]byte, bool) {

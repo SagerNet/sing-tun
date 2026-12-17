@@ -236,52 +236,11 @@ func recomputeChecksums(packet *forwardPacket) {
 }
 
 func clampTCPMSS(packet *forwardPacket, effectiveMTU uint32) {
-	if effectiveMTU == 0 || packet.protocol != uint8(header.TCPProtocolNumber) {
+	overhead := uint32(len(packet.network) - len(packet.transport) + header.TCPMinimumSize)
+	if effectiveMTU <= overhead {
 		return
 	}
-	transport := packet.transport
-	if len(transport) < header.TCPMinimumSize {
-		return
-	}
-	tcpHdr := header.TCP(transport)
-	tcpHeaderLength := int(tcpHdr.DataOffset())
-	if tcpHeaderLength < header.TCPMinimumSize || tcpHeaderLength > len(transport) {
-		return
-	}
-	networkHeaderLength := len(packet.network) - len(transport)
-	if effectiveMTU <= uint32(networkHeaderLength+header.TCPMinimumSize) {
-		return
-	}
-	maxMSS := min(effectiveMTU-uint32(networkHeaderLength+header.TCPMinimumSize), header.TCPMaximumMSS)
-	options := tcpHdr.Options()
-	for i := 0; i < len(options); {
-		switch options[i] {
-		case header.TCPOptionEOL:
-			return
-		case header.TCPOptionNOP:
-			i++
-			continue
-		case header.TCPOptionMSS:
-			if i+header.TCPOptionMSSLength > len(options) || options[i+1] != header.TCPOptionMSSLength {
-				return
-			}
-			currentMSS := binary.BigEndian.Uint16(options[i+2:])
-			if uint32(currentMSS) <= maxMSS {
-				return
-			}
-			binary.BigEndian.PutUint16(options[i+2:], uint16(maxMSS))
-			return
-		default:
-			if i+2 > len(options) {
-				return
-			}
-			optionLength := int(options[i+1])
-			if optionLength < 2 || i+optionLength > len(options) {
-				return
-			}
-			i += optionLength
-		}
-	}
+	header.TCP(packet.transport).ClampMSS(uint16(min(effectiveMTU-overhead, header.TCPMaximumMSS)))
 }
 
 func rewriteEmbeddedDestination(embedded *embeddedPacket, destination tcpip.Address, selector uint16, remapSelector bool) {

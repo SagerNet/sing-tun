@@ -345,12 +345,7 @@ func (c *GoUDPConn) transmit(payload []byte, destination netip.AddrPort) error {
 	packet := buf.NewSize(headerLength + len(payload))
 	defer packet.Release()
 	goEncodeUDPPacket(packet.Extend(headerLength+len(payload)), c.ipVersion, c.local, remote, payload, uint16(c.engine.stack.fragmentIdentification.Add(1)))
-	platformIO := c.engine.platformIO
-	mtu := platformIO.mtu()
-	if packet.Len() <= mtu {
-		return goIgnoreDropped(platformIO.writeDatagram(packet.Bytes(), ForwardFrameMeta{}))
-	}
-	return goWriteFragmented(platformIO, &c.engine.stack.fragmentIdentification, packet.Bytes(), mtu)
+	return goIgnoreDropped(c.engine.platformIO.writeDatagram(packet.Bytes(), ForwardFrameMeta{}))
 }
 
 func goEncodeUDPPacket(packet []byte, ipVersion uint8, source netip.AddrPort, destination netip.AddrPort, payload []byte, ident uint16) {

@@ -987,10 +987,10 @@ func goEncodeSackOption(options []byte, blocks []goSackBlock, base uint32) {
 	header.AddTCPOptionPadding(options, optionsLength)
 }
 
-func (c *GoConn) buildHandshake(localMSS uint16, windowScale bool, sackPermitted bool, flags header.TCPFlags, ackNumber uint32) {
+func (c *GoConn) buildHandshake(windowScale bool, sackPermitted bool, flags header.TCPFlags, ackNumber uint32) {
 	ipHeaderLength := goNetworkHeaderLength(c.ipVersion)
 	optionsStorage := c.handshakeImage[ipHeaderLength+header.TCPMinimumSize:]
-	optionsLength := header.EncodeMSSOption(uint32(localMSS), optionsStorage)
+	optionsLength := header.EncodeMSSOption(uint32(c.localMSS), optionsStorage)
 	if windowScale {
 		optionsLength += header.EncodeWSOption(int(c.localWindowShift), optionsStorage[optionsLength:])
 	}

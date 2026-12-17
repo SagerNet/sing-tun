@@ -10,21 +10,39 @@ import (
 // grows to the burst high-water mark within a batch and is trimmed afterwards.
 const segmentRetainCount = 128
 
-func tcpSegmentSize(packet *forwardPacket, raw []byte, effectiveMTU uint32) (headerLength int, segmentSize int, ok bool) {
-	if packet.fragment || len(packet.transport) < header.TCPMinimumSize {
-		return 0, 0, false
+type splitType uint8
+
+const (
+	splitNone splitType = iota
+	splitTCP
+	splitIPv4
+	splitIPv6
+	splitTooBig
+)
+
+type packetSplit struct {
+	kind         splitType
+	headerLength int
+	segmentSize  int
+}
+
+func (p *forwardPacket) splitForMTU(mtu uint32, local bool) packetSplit {
+	if mtu == 0 || uint32(len(p.network)) <= mtu {
+		return packetSplit{}
 	}
-	networkLength := len(raw) - len(packet.transport)
-	if packet.ipVersion == 6 && networkLength != header.IPv6MinimumSize {
-		return 0, 0, false
+	if p.protocol == uint8(header.TCPProtocolNumber) && p.hasFlow && !p.fragment {
+		headerLength := len(p.network) - len(p.transport) + int(header.TCP(p.transport).DataOffset())
+		if int(mtu) > headerLength {
+			return packetSplit{kind: splitTCP, headerLength: headerLength, segmentSize: int(mtu) - headerLength}
+		}
 	}
-	tcpHeaderLength := int(header.TCP(packet.transport).DataOffset())
-	if tcpHeaderLength < header.TCPMinimumSize || tcpHeaderLength > len(packet.transport) {
-		return 0, 0, false
+	if p.ipVersion == 4 && header.IPv4(p.network).Flags()&header.IPv4FlagDontFragment == 0 {
+		return packetSplit{kind: splitIPv4}
 	}
-	headerLength = networkLength + tcpHeaderLength
-	segmentSize = int(effectiveMTU) - headerLength
-	return headerLength, segmentSize, segmentSize > 0
+	if p.ipVersion == 6 && local {
+		return packetSplit{kind: splitIPv6}
+	}
+	return packetSplit{kind: splitTooBig}
 }
 
 // Linux delivers TSO aggregates to the TUN even with IFF_VNET_HDR off
@@ -116,6 +134,19 @@ func fragmentIPv6Packet(packet header.IPv6, effectiveMTU uint32, ident uint32, h
 		return nil, false
 	}
 	transportProtocol := packet.NextHeader()
+	var baseOffset int
+	var originalMore bool
+	if transportProtocol == header.IPv6FragmentHeader {
+		original := header.IPv6Fragment(payload)
+		if !original.IsValid() {
+			return nil, false
+		}
+		transportProtocol = original.NextHeader()
+		baseOffset = int(original.FragmentOffset()) * 8
+		originalMore = original.More()
+		ident = original.ID()
+		payload = original.Payload()
+	}
 	fragments := make([][]byte, 0, (len(payload)+maxFragmentPayload-1)/maxFragmentPayload)
 	for start := 0; start < len(payload); start += maxFragmentPayload {
 		end := min(start+maxFragmentPayload, len(payload))
@@ -124,7 +155,7 @@ func fragmentIPv6Packet(packet header.IPv6, effectiveMTU uint32, ident uint32, h
 		copy(fragment, packet[:header.IPv6MinimumSize])
 		fragment.SetNextHeader(header.IPv6FragmentHeader)
 		fragment.SetPayloadLength(uint16(header.IPv6FragmentHeaderSize + end - start))
-		encodeIPv6FragmentHeader(fragment[header.IPv6MinimumSize:], transportProtocol, start, end < len(payload), ident)
+		encodeIPv6FragmentHeader(fragment[header.IPv6MinimumSize:], transportProtocol, baseOffset+start, originalMore || end < len(payload), ident)
 		copy(fragment[header.IPv6MinimumSize+header.IPv6FragmentHeaderSize:], payload[start:end])
 		fragments = append(fragments, buffer)
 	}
