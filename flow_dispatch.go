@@ -52,6 +52,7 @@ type ForwardFrameMeta struct {
 	checksumStart  uint16
 	checksumOffset uint16
 	gsoType        uint8
+	forwarded      bool
 	gsoSize        uint16
 }
 
@@ -683,13 +684,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if !portAddress.IsValid() {
 		return nil, createFlowUnsupported
 	}
-	effectiveMTU := verdict.Port.PortMTU()
-	if s.dispatcher.mtu != 0 && (effectiveMTU == 0 || s.dispatcher.mtu < effectiveMTU) {
-		effectiveMTU = s.dispatcher.mtu
-	}
-	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
-		return nil, createFlowUnsupported
-	}
 	isICMP := isICMPProtocol(packet.protocol)
 	clientDestinationAddress := packet.destination.Addr()
 	clientDestinationPort := packet.destination.Port()
@@ -703,6 +697,22 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	}
 	if verdict.Destination.Port() != 0 && !isICMP {
 		serverPort = verdict.Destination.Port()
+	}
+	clientMTU := s.dispatcher.mtu
+	if link, ok := s.writeback.(PortWithPathMTU); ok {
+		clientMTU = link.PathMTU(packet.source.Addr())
+	}
+	var effectiveMTU uint32
+	if link, ok := portCapability[PortWithPathMTU](verdict.Port); ok {
+		effectiveMTU = link.PathMTU(serverAddress)
+	} else {
+		effectiveMTU = verdict.Port.PortMTU()
+	}
+	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
+		effectiveMTU = clientMTU
+	}
+	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
+		return nil, createFlowUnsupported
 	}
 	nat := s.dispatcher.natFor(verdict.Port)
 	if nat == nil {
@@ -887,35 +897,29 @@ func relayFlow(output relayOutput, log logger.Logger, flow *forwardFlow, rule *r
 			}
 		}
 	}
-	if effectiveMTU != 0 && uint32(len(raw)) > effectiveMTU {
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			headerLength, segmentSize, segmentable := tcpSegmentSize(packet, raw, effectiveMTU)
-			if segmentable {
-				countRelay(flow, len(raw), reverse)
-				rewritePacket(packet, rule, flow.effectiveMTU)
-				err := segmentTCP(output, packet, raw, headerLength, segmentSize)
-				if err != nil {
-					log.Trace(E.Cause(err, "segment packet"))
-				}
-				return
-			}
-		} else if packet.ipVersion == 4 && header.IPv4(packet.network).Flags()&header.IPv4FlagDontFragment == 0 {
-			countRelay(flow, len(raw), reverse)
-			rewritePacket(packet, rule, flow.effectiveMTU)
-			fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
-			if ok {
-				for _, fragment := range fragments {
-					output.relaySegment(fragment)
-				}
-			}
-			return
-		}
+	split := packet.splitForMTU(effectiveMTU, false)
+	if split.kind == splitTooBig {
 		output.relayTooBig(packet, flow.effectiveMTU)
 		return
 	}
 	countRelay(flow, len(raw), reverse)
 	rewritePacket(packet, rule, flow.effectiveMTU)
-	output.relayPacket(raw)
+	switch split.kind {
+	case splitTCP:
+		err := segmentTCP(output, packet, raw, split.headerLength, split.segmentSize)
+		if err != nil {
+			log.Trace(E.Cause(err, "segment packet"))
+		}
+	case splitIPv4:
+		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
+		if ok {
+			for _, fragment := range fragments {
+				output.relaySegment(fragment)
+			}
+		}
+	default:
+		output.relayPacket(raw)
+	}
 }
 
 func countRelay(flow *forwardFlow, n int, reverse bool) {

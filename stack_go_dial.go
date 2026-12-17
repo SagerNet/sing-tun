@@ -63,7 +63,7 @@ func goIPVersion(addr netip.Addr) uint8 {
 func (s *Go) selectEngine(destination netip.AddrPort) (*goEngine, error) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	if s.closed.Load() {
+	if s.closed.Load() || len(s.engines) == 0 {
 		return nil, net.ErrClosed
 	}
 	return s.engines[maphash.Comparable(s.engines[0].sequenceSeed, destination)%uint64(len(s.engines))], nil
@@ -109,7 +109,8 @@ func (e *goEngine) handleDial(conn *GoConn) {
 	conn.local.Port = port
 	conn.sendISN = e.initialSequence(key, now)
 	conn.lastActivity = now
-	conn.buildHandshake(e.localMSS(conn.ipVersion), true, true, header.TCPFlagSyn, 0)
+	conn.initializeMSS()
+	conn.buildHandshake(true, true, header.TCPFlagSyn, 0)
 	err := goIgnoreDropped(conn.engine.platformIO.writePacket(conn.handshakeImage[:conn.handshakeLength], ForwardFrameMeta{}))
 	if err != nil {
 		e.detachConn(conn, E.Cause(err, "go: send SYN"), goDeathImmediate)
@@ -128,7 +129,7 @@ func (e *goEngine) retransmitSyn(conn *GoConn, now int64) {
 		e.detachConn(conn, E.Cause(syscall.ETIMEDOUT, "go: connect timeout"), goDeathImmediate)
 		return
 	}
-	conn.buildHandshake(e.localMSS(conn.ipVersion), true, true, header.TCPFlagSyn, 0)
+	conn.buildHandshake(true, true, header.TCPFlagSyn, 0)
 	err := goIgnoreDropped(conn.engine.platformIO.writePacket(conn.handshakeImage[:conn.handshakeLength], ForwardFrameMeta{}))
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: resend SYN"))
@@ -161,8 +162,6 @@ func (e *goEngine) inputSynSent(conn *GoConn, parsed *forwardPacket, tcpHdr head
 	synOptions := header.ParseSynOptions(tcpHdr[header.TCPMinimumSize:dataOffset], true)
 	now := e.coarseTime.Load()
 	conn.clientISN = tcpHdr.SequenceNumber()
-	conn.peerMSS = synOptions.MSS
-	effectiveMSS := min(synOptions.MSS, e.localMSS(conn.ipVersion))
 	conn.sackPermitted = synOptions.SACKPermitted
 	if synOptions.WS >= 0 {
 		conn.peerWindowShift = uint8(synOptions.WS)
@@ -171,12 +170,10 @@ func (e *goEngine) inputSynSent(conn *GoConn, parsed *forwardPacket, tcpHdr head
 	}
 	if synOptions.TS {
 		conn.tsRecent.Store(synOptions.TSVal)
-		effectiveMSS -= goTimestampOptionLength
 	} else {
 		conn.timestampsEnabled = false
 	}
-	conn.effectiveMSS.Store(uint32(effectiveMSS))
-	e.initializeSession(conn, now, tcpHdr.WindowSize())
+	e.initializeSession(conn, now, tcpHdr.WindowSize(), synOptions.MSS)
 	if conn.handshakeAttempts == 0 {
 		roundTrip := max((now-conn.handshakeStamp)/int64(time.Microsecond), 1)
 		e.ackUpdateRoundTrip(conn, 0, roundTrip, -1, roundTrip, &e.rateSample, 0, false, now)

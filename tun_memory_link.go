@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -23,32 +24,16 @@ const (
 	goARPReply            = 2
 	goARPPacketLength     = 28
 
-	goNDPHopLimit                    = 255
-	goNDPOptionSourceAddress         = 1
-	goNDPOptionTargetAddress         = 2
-	goNDPOptionPrefix                = 3
-	goNDPOptionMTU                   = 5
-	goNDPAdvertisementRouter         = 0x80
-	goNDPAdvertisementSolicited      = 0x40
-	goNDPAdvertisementOverride       = 0x20
-	goNDPPrefixOnLink                = 0x80
-	goNDPPrefixAutonomous            = 0x40
-	goNDPNeighborAdvertisementLength = header.ICMPv6NeighborAdvertMinimumSize + 8
-	goNDPNeighborSolicitationLength  = header.ICMPv6NeighborSolicitMinimumSize + 8
-	goNDPRouterAdvertisementLength   = header.ICMPv6HeaderSize + header.NDPRAMinimumSize
 	goNDPRouterHopLimit              = 64
-	goNDPRouterLifetime              = 1800
-	goNDPRouterAdvertisementInterval = goNDPRouterLifetime / 3 * time.Second
-	goNDPValidLifetime               = 2592000
-	goNDPPreferredLifetime           = 604800
+	goNDPRouterLifetime              = 30 * time.Minute
+	goNDPRouterAdvertisementInterval = goNDPRouterLifetime / 3
+	goNDPValidLifetime               = 30 * 24 * time.Hour
+	goNDPPreferredLifetime           = 7 * 24 * time.Hour
 
 	goPeerSolicitationInterval = 100 * time.Millisecond
 )
 
-var (
-	goIPv6AllNodes      = netip.AddrFrom16(header.IPv6AllNodesMulticastAddress.As16())
-	goEthernetBroadcast = [header.EthernetAddressSize]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-)
+var goEthernetBroadcast = [header.EthernetAddressSize]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
 func goPackMAC(address []byte) uint64 {
 	var packed [8]byte
@@ -81,19 +66,23 @@ func (t *MemoryTun) linkDestination(packet []byte) ([header.EthernetAddressSize]
 }
 
 func (t *MemoryTun) routerAddress() netip.Addr {
-	return netip.AddrFrom16([16]byte{
-		0xfe, 0x80, 0, 0, 0, 0, 0, 0,
-		t.gatewayMAC[0] ^ 0x02, t.gatewayMAC[1], t.gatewayMAC[2], 0xff, 0xfe, t.gatewayMAC[3], t.gatewayMAC[4], t.gatewayMAC[5],
-	})
+	return netip.AddrFrom16(header.LinkLocalAddr(tcpip.LinkAddress(t.gatewayMAC[:])).As16())
 }
 
-func (t *MemoryTun) outboundQueueForIPv4(destination [header.IPv4AddressSize]byte) *OutboundQueue {
-	if t.route == nil {
-		return t.outbound
+func (t *MemoryTun) outboundQueue(packet []byte, destination netip.Addr) *OutboundQueue {
+	var queue *OutboundQueue
+	if t.route != nil && packet != nil {
+		queue = t.route(packet)
+	} else if t.routeDestination != nil {
+		if !destination.IsValid() {
+			if header.IPVersion(packet) == header.IPv4Version {
+				destination = header.IPv4(packet).DestinationAddr()
+			} else {
+				destination = header.IPv6(packet).DestinationAddr()
+			}
+		}
+		queue = t.routeDestination(destination)
 	}
-	var packet [header.IPv4MinimumSize]byte
-	header.IPv4(packet[:]).Encode(&header.IPv4Fields{TotalLength: header.IPv4MinimumSize, DstAddr: netip.AddrFrom4(destination)})
-	queue := t.route(packet[:])
 	if queue == nil {
 		return t.outbound
 	}
@@ -340,7 +329,7 @@ func (o *goMemoryIO) writeARP(operation uint16, destination [header.EthernetAddr
 		link = link[goVirtioHeaderLength:]
 	}
 	o.tun.encodeEthernetHeader(link, destination, goEthernetTypeARP)
-	err := o.tun.outboundQueueForIPv4(targetIP).enqueue(frame, nil, goOutboundControl, nil, 0)
+	err := o.tun.outboundQueue(packet, netip.AddrFrom4(targetIP)).enqueue(frame, nil, goOutboundControl, nil, 0)
 	if err != nil {
 		o.stack.logger.Trace(E.Cause(err, "go: write ARP"))
 	}
@@ -360,21 +349,19 @@ func (o *goMemoryIO) solicitPeer(packet []byte) {
 		o.writeARP(goARPRequest, goEthernetBroadcast, senderIP, [header.EthernetAddressSize]byte{}, [header.IPv4AddressSize]byte(header.IPv4(packet).DestinationAddressSlice()))
 		return
 	}
-	target := header.IPv6(packet).DestinationAddressSlice()
-	var request [header.IPv6MinimumSize + goNDPNeighborSolicitationLength]byte
+	target := header.IPv6(packet).DestinationAddress()
+	var request [header.IPv6MinimumSize + header.ICMPv6NeighborSolicitMinimumSize + header.NDPLinkLayerAddressSize]byte
 	message := header.ICMPv6(request[header.IPv6MinimumSize:])
 	message.SetType(header.ICMPv6NeighborSolicit)
-	copy(message[8:24], target)
-	message[24] = goNDPOptionSourceAddress
-	message[25] = 1
-	copy(message[26:32], o.tun.gatewayMAC[:])
-	solicitedNode := netip.AddrFrom16([16]byte{0xff, 0x02, 11: 0x01, 12: 0xff, 13: target[13], 14: target[14], 15: target[15]})
-	o.writeNDP(request[:], o.tun.routerAddress(), solicitedNode)
+	solicit := header.NDPNeighborSolicit(message.MessageBody())
+	solicit.SetTargetAddress(target)
+	solicit.Options().Serialize(header.NDPOptionsSerializer{header.NDPSourceLinkLayerAddressOption(o.tun.gatewayMAC[:])})
+	o.writeNDP(request[:], o.tun.routerAddress(), netip.AddrFrom16(header.SolicitedNodeAddr(target).As16()))
 }
 
 func (o *goMemoryIO) answerNDP(packet []byte) bool {
 	ipHeader := header.IPv6(packet)
-	if !ipHeader.IsValid(len(packet)) || ipHeader.NextHeader() != uint8(header.ICMPv6ProtocolNumber) || ipHeader.HopLimit() != goNDPHopLimit {
+	if !ipHeader.IsValid(len(packet)) || ipHeader.TransportProtocol() != header.ICMPv6ProtocolNumber || ipHeader.HopLimit() != header.NDPHopLimit {
 		return false
 	}
 	message := header.ICMPv6(ipHeader.Payload())
@@ -384,14 +371,14 @@ func (o *goMemoryIO) answerNDP(packet []byte) bool {
 	switch message.Type() {
 	case header.ICMPv6NeighborSolicit:
 		if len(message) >= header.ICMPv6NeighborSolicitMinimumSize {
-			o.answerNeighborSolicitation(ipHeader.SourceAddr(), netip.AddrFrom16([16]byte(message[8:24])))
+			o.answerNeighborSolicitation(ipHeader.SourceAddr(), header.NDPNeighborSolicit(message.MessageBody()).TargetAddr())
 		}
 		return true
 	case header.ICMPv6RouterSolicit:
 		if len(o.tun.inet6Prefix) > 0 {
 			destination := ipHeader.SourceAddr()
 			if destination.IsUnspecified() {
-				destination = goIPv6AllNodes
+				destination = netip.IPv6LinkLocalAllNodes()
 			}
 			o.advertiseRouter(destination)
 		}
@@ -405,26 +392,26 @@ func (o *goMemoryIO) answerNeighborSolicitation(source netip.Addr, target netip.
 	if source.IsUnspecified() || target == source || target.IsMulticast() {
 		return
 	}
-	var reply [header.IPv6MinimumSize + goNDPNeighborAdvertisementLength]byte
+	var reply [header.IPv6MinimumSize + header.ICMPv6NeighborAdvertMinimumSize + header.NDPLinkLayerAddressSize]byte
 	message := header.ICMPv6(reply[header.IPv6MinimumSize:])
 	message.SetType(header.ICMPv6NeighborAdvert)
-	message[4] = goNDPAdvertisementRouter | goNDPAdvertisementSolicited | goNDPAdvertisementOverride
-	targetAddress := target.As16()
-	copy(message[8:24], targetAddress[:])
-	message[24] = goNDPOptionTargetAddress
-	message[25] = 1
-	copy(message[26:32], o.tun.gatewayMAC[:])
+	advert := header.NDPNeighborAdvert(message.MessageBody())
+	advert.SetRouterFlag(true)
+	advert.SetSolicitedFlag(true)
+	advert.SetOverrideFlag(true)
+	advert.SetTargetAddr(target)
+	advert.Options().Serialize(header.NDPOptionsSerializer{header.NDPTargetLinkLayerAddressOption(o.tun.gatewayMAC[:])})
 	o.writeNDP(reply[:], target, source)
 }
 
 func (o *goMemoryIO) loopRouterAdvertisement() {
-	o.advertiseRouter(goIPv6AllNodes)
+	o.advertiseRouter(netip.IPv6LinkLocalAllNodes())
 	ticker := time.NewTicker(goNDPRouterAdvertisementInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			o.advertiseRouter(goIPv6AllNodes)
+			o.advertiseRouter(netip.IPv6LinkLocalAllNodes())
 		case <-o.closeSignal:
 			return
 		case <-o.tun.outbound.closeSignal:
@@ -434,51 +421,25 @@ func (o *goMemoryIO) loopRouterAdvertisement() {
 }
 
 func (o *goMemoryIO) advertiseRouter(destination netip.Addr) {
-	reply := make([]byte, header.IPv6MinimumSize+goNDPRouterAdvertisementLength+16+32*len(o.tun.inet6Prefix))
+	options := header.NDPOptionsSerializer{
+		header.NDPSourceLinkLayerAddressOption(o.tun.gatewayMAC[:]),
+		header.NDPMTUOption(o.tun.MTU()),
+	}
+	for _, prefix := range o.tun.inet6Prefix {
+		options = append(options, header.NewNDPPrefixInformation(prefix, true, prefix.Bits() == 64, goNDPValidLifetime, goNDPPreferredLifetime))
+	}
+	reply := make([]byte, header.IPv6MinimumSize+header.ICMPv6RouterAdvertMinimumSize+options.Length())
 	message := header.ICMPv6(reply[header.IPv6MinimumSize:])
 	message.SetType(header.ICMPv6RouterAdvert)
-	message[4] = goNDPRouterHopLimit
-	binary.BigEndian.PutUint16(message[6:], goNDPRouterLifetime)
-	options := message[goNDPRouterAdvertisementLength:]
-	options[0] = goNDPOptionSourceAddress
-	options[1] = 1
-	copy(options[2:8], o.tun.gatewayMAC[:])
-	options[8] = goNDPOptionMTU
-	options[9] = 1
-	binary.BigEndian.PutUint32(options[12:], uint32(o.tun.MTU()))
-	options = options[16:]
-	for _, prefix := range o.tun.inet6Prefix {
-		options[0] = goNDPOptionPrefix
-		options[1] = 4
-		options[2] = uint8(prefix.Bits())
-		options[3] = goNDPPrefixOnLink
-		if prefix.Bits() == 64 {
-			options[3] |= goNDPPrefixAutonomous
-		}
-		binary.BigEndian.PutUint32(options[4:], goNDPValidLifetime)
-		binary.BigEndian.PutUint32(options[8:], goNDPPreferredLifetime)
-		prefixAddress := prefix.Masked().Addr().As16()
-		copy(options[16:32], prefixAddress[:])
-		options = options[32:]
-	}
+	advert := header.NDPRouterAdvert(message.MessageBody())
+	advert.SetCurrHopLimit(goNDPRouterHopLimit)
+	advert.SetRouterLifetime(goNDPRouterLifetime)
+	advert.Options().Serialize(options)
 	o.writeNDP(reply, o.tun.routerAddress(), destination)
 }
 
 func (o *goMemoryIO) writeNDP(packet []byte, source netip.Addr, destination netip.Addr) {
-	ipHeader := header.IPv6(packet)
-	ipHeader.Encode(&header.IPv6Fields{
-		PayloadLength:     uint16(len(packet) - header.IPv6MinimumSize),
-		TransportProtocol: header.ICMPv6ProtocolNumber,
-		HopLimit:          goNDPHopLimit,
-		SrcAddr:           source,
-		DstAddr:           destination,
-	})
-	message := header.ICMPv6(ipHeader.Payload())
-	message.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
-		Header: message,
-		Src:    ipHeader.SourceAddressSlice(),
-		Dst:    ipHeader.DestinationAddressSlice(),
-	}))
+	header.IPv6(packet).EncodeNDP(source, destination)
 	segments := [1][]byte{packet}
 	err := o.enqueue(segments[:], ForwardFrameMeta{}, goOutboundControl, nil, 0)
 	if err != nil {

@@ -150,17 +150,13 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 		conn.localWindowShift = goLocalWindowShift
 		conn.peerWindowShift = uint8(synOptions.WS)
 	}
-	localMSS := e.localMSS(parsed.ipVersion)
-	conn.peerMSS = synOptions.MSS
-	effectiveMSS := min(synOptions.MSS, localMSS)
 	if synOptions.TS {
 		conn.timestampsEnabled = true
 		conn.tsRecent.Store(synOptions.TSVal)
-		effectiveMSS -= goTimestampOptionLength
 	}
-	conn.effectiveMSS.Store(uint32(effectiveMSS))
-	e.initializeSession(conn, now, tcpHdr.WindowSize())
-	conn.buildHandshake(localMSS, synOptions.WS >= 0, synOptions.SACKPermitted, header.TCPFlagSyn|header.TCPFlagAck, clientISN+1)
+	conn.initializeMSS()
+	e.initializeSession(conn, now, tcpHdr.WindowSize(), synOptions.MSS)
+	conn.buildHandshake(synOptions.WS >= 0, synOptions.SACKPermitted, header.TCPFlagSyn|header.TCPFlagAck, clientISN+1)
 	conn.keyed = true
 	e.stack.directory.insert(key, conn)
 	if listener != nil {
@@ -172,7 +168,17 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 	go e.stack.handler.NewConnectionEx(e.stack.ctx, conn, source, destination, nil)
 }
 
-func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow uint16) {
+func (c *GoConn) initializeMSS() {
+	mss := c.engine.platformIO.pathMTU(c.peer.Addr) - goNetworkHeaderLength(c.ipVersion) - header.TCPMinimumSize
+	c.localMSS = uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
+}
+
+func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow, peerMSS uint16) {
+	effectiveMSS := min(peerMSS, conn.localMSS)
+	if conn.timestampsEnabled {
+		effectiveMSS -= goTimestampOptionLength
+	}
+	conn.effectiveMSS.Store(uint32(effectiveMSS))
 	conn.receiveCapacity = min(e.stack.profile.receiveBase, conn.receiveWindowBound())
 	conn.receiveNext = 1
 	conn.lastAckSent = 1
@@ -199,11 +205,6 @@ func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow uint16)
 	conn.sendPermit.Store(1 + min(uint64(conn.congestionWindow)*uint64(conn.effectiveMSS.Load()), conn.peerWindow))
 	conn.sendPacketPermit.Store(conn.congestionWindow)
 	conn.refreshWindowUpdateAt()
-}
-
-func (e *goEngine) localMSS(ipVersion uint8) uint16 {
-	mss := e.platformIO.mtu() - goNetworkHeaderLength(ipVersion) - header.TCPMinimumSize
-	return uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
 }
 
 func (e *goEngine) evictFlow() bool {

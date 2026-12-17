@@ -30,6 +30,8 @@ type MemoryTunOptions struct {
 	BatchSize              int
 	Outbound               func(packets []*buf.Buffer)
 	Route                  func(packet []byte) *OutboundQueue
+	RouteByDestination     func(destination netip.Addr) *OutboundQueue
+	IsLocalAddress         func(address netip.Addr) bool
 	Ethernet               bool
 	VirtioNetHeader        bool
 	ChecksumOffload        bool
@@ -46,6 +48,9 @@ type MemoryTun struct {
 	rearSpace        int
 	batchSize        int
 	route            func(packet []byte) *OutboundQueue
+	routeDestination func(destination netip.Addr) *OutboundQueue
+	isLocalAddress   func(address netip.Addr) bool
+	fragmentID       atomic.Uint32
 	ethernet         bool
 	virtioHeader     bool
 	linkHeaderLength int
@@ -74,14 +79,16 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		batchSize = memoryTunDefaultBatchSize
 	}
 	memoryTun := &MemoryTun{
-		headroom:     options.Headroom,
-		rearSpace:    options.RearSpace,
-		batchSize:    batchSize,
-		route:        options.Route,
-		ethernet:     options.Ethernet,
-		virtioHeader: options.VirtioNetHeader,
-		inet6Prefix:  options.Inet6Prefix,
-		inbound:      newGoPacketRing(4 * batchSize),
+		headroom:         options.Headroom,
+		rearSpace:        options.RearSpace,
+		batchSize:        batchSize,
+		route:            options.Route,
+		routeDestination: options.RouteByDestination,
+		isLocalAddress:   options.IsLocalAddress,
+		ethernet:         options.Ethernet,
+		virtioHeader:     options.VirtioNetHeader,
+		inet6Prefix:      options.Inet6Prefix,
+		inbound:          newGoPacketRing(4 * batchSize),
 	}
 	if options.VirtioNetHeader {
 		memoryTun.linkHeaderLength += goVirtioHeaderLength
@@ -124,6 +131,10 @@ func (t *MemoryTun) UpdateRouteOptions(tunOptions Options) error {
 
 func (t *MemoryTun) MTU() int {
 	return int(t.mtu.Load())
+}
+
+func (t *MemoryTun) PathMTU(destination netip.Addr) uint32 {
+	return uint32(t.outboundQueue(nil, destination).mtu())
 }
 
 func (t *MemoryTun) UpdateMTU(mtu int) {

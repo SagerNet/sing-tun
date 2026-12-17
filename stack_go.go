@@ -191,6 +191,10 @@ func (s *Go) PortMTU() uint32 {
 	return uint32(s.mtu)
 }
 
+func (s *Go) UpstreamPort() any {
+	return s.tun
+}
+
 func (s *Go) AttachReturn(returnPath Return) error {
 	return s.dispatcher.attachReturn(returnPath)
 }
@@ -204,7 +208,7 @@ func (s *Go) WritePackets(packets [][]byte) error {
 	platformIO := s.engines[0].platformIO
 	var writeErr error
 	for _, packet := range packets {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writeDatagram(packet, ForwardFrameMeta{forwarded: true})))
 	}
 	return writeErr
 }

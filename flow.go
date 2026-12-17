@@ -82,6 +82,10 @@ type RoutedPort interface {
 	RoutedPort()
 }
 
+type PortWithPathMTU interface {
+	PathMTU(destination netip.Addr) uint32
+}
+
 type SelectorRange struct {
 	Start uint16
 	Count uint16
