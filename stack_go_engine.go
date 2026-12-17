@@ -722,14 +722,11 @@ func (e *goEngine) hasLocalEndpoint(parsed *forwardPacket) bool {
 
 func (e *goEngine) processParsed(buffer *buf.Buffer, meta ForwardFrameMeta, parsed *forwardPacket) {
 	if parsed.protocol == uint8(header.UDPProtocolNumber) {
-		if len(parsed.transport) < header.UDPMinimumSize {
+		udp := header.UDP(parsed.transport)
+		if !udp.IsValid(len(udp)) {
 			return
 		}
-		length := int(header.UDP(parsed.transport).Length())
-		if length < header.UDPMinimumSize || length > len(parsed.transport) {
-			return
-		}
-		parsed.transport = parsed.transport[:length]
+		parsed.transport = udp[:udp.Length()]
 	}
 	if e.stack.validateChecksum && !meta.needsChecksum && !meta.dataValid && !goValidateTransportChecksum(parsed) {
 		return
@@ -793,18 +790,14 @@ func goValidateTransportChecksum(parsed *forwardPacket) bool {
 			return false
 		}
 	case uint8(header.UDPProtocolNumber):
-		if len(transport) < header.UDPMinimumSize {
-			return false
-		}
 		udpHeader := header.UDP(transport)
-		length := int(udpHeader.Length())
-		if length < header.UDPMinimumSize || length > len(transport) {
+		if !udpHeader.IsValid(len(transport)) {
 			return false
 		}
 		if udpHeader.Checksum() == 0 {
 			return parsed.ipVersion == 4
 		}
-		transport = transport[:length]
+		transport = transport[:udpHeader.Length()]
 	case uint8(header.ICMPv4ProtocolNumber):
 		return len(transport) >= header.ICMPv4MinimumSize && checksum.Checksum(transport, 0) == 0xffff
 	case uint8(header.ICMPv6ProtocolNumber):

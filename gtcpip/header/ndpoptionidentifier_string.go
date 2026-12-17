@@ -25,20 +25,24 @@ func _() {
 	_ = x[ndpSourceLinkLayerAddressOptionType-1]
 	_ = x[ndpTargetLinkLayerAddressOptionType-2]
 	_ = x[ndpPrefixInformationType-3]
+	_ = x[ndpMTUOptionType-5]
 	_ = x[ndpNonceOptionType-14]
 	_ = x[ndpRecursiveDNSServerOptionType-25]
 	_ = x[ndpDNSSearchListOptionType-31]
+	_ = x[ndpRouteInformationType-24]
 }
 
 const (
 	_ndpOptionIdentifier_name_0 = "ndpSourceLinkLayerAddressOptionTypendpTargetLinkLayerAddressOptionTypendpPrefixInformationType"
-	_ndpOptionIdentifier_name_1 = "ndpNonceOptionType"
-	_ndpOptionIdentifier_name_2 = "ndpRecursiveDNSServerOptionType"
-	_ndpOptionIdentifier_name_3 = "ndpDNSSearchListOptionType"
+	_ndpOptionIdentifier_name_1 = "ndpMTUOptionType"
+	_ndpOptionIdentifier_name_2 = "ndpNonceOptionType"
+	_ndpOptionIdentifier_name_3 = "ndpRouteInformationTypendpRecursiveDNSServerOptionType"
+	_ndpOptionIdentifier_name_4 = "ndpDNSSearchListOptionType"
 )
 
 var (
 	_ndpOptionIdentifier_index_0 = [...]uint8{0, 35, 70, 94}
+	_ndpOptionIdentifier_index_3 = [...]uint8{0, 23, 54}
 )
 
 func (i ndpOptionIdentifier) String() string {
@@ -46,12 +50,15 @@ func (i ndpOptionIdentifier) String() string {
 	case 1 <= i && i <= 3:
 		i -= 1
 		return _ndpOptionIdentifier_name_0[_ndpOptionIdentifier_index_0[i]:_ndpOptionIdentifier_index_0[i+1]]
-	case i == 14:
+	case i == 5:
 		return _ndpOptionIdentifier_name_1
-	case i == 25:
+	case i == 14:
 		return _ndpOptionIdentifier_name_2
+	case 24 <= i && i <= 25:
+		i -= 24
+		return _ndpOptionIdentifier_name_3[_ndpOptionIdentifier_index_3[i]:_ndpOptionIdentifier_index_3[i+1]]
 	case i == 31:
-		return _ndpOptionIdentifier_name_3
+		return _ndpOptionIdentifier_name_4
 	default:
 		return "ndpOptionIdentifier(" + strconv.FormatInt(int64(i), 10) + ")"
 	}

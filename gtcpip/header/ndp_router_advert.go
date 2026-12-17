@@ -156,15 +156,35 @@ func (b NDPRouterAdvert) CurrHopLimit() uint8 {
 	return b[ndpRACurrHopLimitOffset]
 }
 
+func (b NDPRouterAdvert) SetCurrHopLimit(limit uint8) {
+	b[ndpRACurrHopLimitOffset] = limit
+}
+
 // ManagedAddrConfFlag returns the value of the Managed Address Configuration
 // flag.
 func (b NDPRouterAdvert) ManagedAddrConfFlag() bool {
 	return b[ndpRAFlagsOffset]&ndpRAManagedAddrConfFlagMask != 0
 }
 
+func (b NDPRouterAdvert) SetManagedAddrConfFlag(managed bool) {
+	if managed {
+		b[ndpRAFlagsOffset] |= ndpRAManagedAddrConfFlagMask
+	} else {
+		b[ndpRAFlagsOffset] &^= ndpRAManagedAddrConfFlagMask
+	}
+}
+
 // OtherConfFlag returns the value of the Other Configuration flag.
 func (b NDPRouterAdvert) OtherConfFlag() bool {
 	return b[ndpRAFlagsOffset]&ndpRAOtherConfFlagMask != 0
+}
+
+func (b NDPRouterAdvert) SetOtherConfFlag(other bool) {
+	if other {
+		b[ndpRAFlagsOffset] |= ndpRAOtherConfFlagMask
+	} else {
+		b[ndpRAFlagsOffset] &^= ndpRAOtherConfFlagMask
+	}
 }
 
 // DefaultRouterPreference returns the Default Router Preference field.
@@ -180,6 +200,10 @@ func (b NDPRouterAdvert) DefaultRouterPreference() NDPRoutePreference {
 func (b NDPRouterAdvert) RouterLifetime() time.Duration {
 	// The field is the time in seconds, as per RFC 4861 section 4.2.
 	return time.Second * time.Duration(binary.BigEndian.Uint16(b[ndpRARouterLifetimeOffset:]))
+}
+
+func (b NDPRouterAdvert) SetRouterLifetime(lifetime time.Duration) {
+	binary.BigEndian.PutUint16(b[ndpRARouterLifetimeOffset:], uint16(lifetime/time.Second))
 }
 
 // ReachableTime returns the time that a node assumes a neighbor is reachable

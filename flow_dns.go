@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"sync/atomic"
 
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -87,13 +86,7 @@ func (w *dnsResponseWriter) WritePacket(buffer *buf.Buffer, destination M.Socksa
 		Length:  uint16(udpLen),
 	})
 	copy(udpHdr.Payload(), buffer.Bytes())
-	udpChecksum := ^checksum.Checksum(udpHdr.Payload(), udpHdr.CalculateChecksum(
-		header.PseudoHeaderChecksum(header.UDPProtocolNumber, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), uint16(udpLen)),
-	))
-	if udpChecksum == 0 {
-		udpChecksum = 0xffff
-	}
-	udpHdr.SetChecksum(udpChecksum)
+	udpHdr.SetChecksumFromPayload(ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice())
 	if inet4Hdr, isInet4 := ipHdr.(header.IPv4); isInet4 {
 		inet4Hdr.SetChecksum(^inet4Hdr.CalculateChecksum())
 	}

@@ -63,7 +63,7 @@ func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 			source:      netip.AddrPortFrom(ipHdr.SourceAddr(), 0),
 			destination: netip.AddrPortFrom(ipHdr.DestinationAddr(), 0),
 		}
-		if ipHdr.More() || ipHdr.FragmentOffset() != 0 {
+		if ipHdr.IsFragment() {
 			valid := parsed.parseFragment(uint32(ipHdr.ID()), int(ipHdr.FragmentOffset()), ipHdr.More(), ipHdr.Payload())
 			return parsed, valid
 		}

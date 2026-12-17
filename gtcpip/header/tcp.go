@@ -16,6 +16,7 @@ package header
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
@@ -368,6 +369,45 @@ func (b TCP) IsChecksumValid(src, dst tcpip.Address, payloadChecksum, payloadLen
 // Options returns a slice that holds the unparsed TCP options in the segment.
 func (b TCP) Options() []byte {
 	return b[TCPMinimumSize:b.DataOffset()]
+}
+
+func (b TCP) ClampMSS(maxMSS uint16) bool {
+	if len(b) < TCPMinimumSize || !b.Flags().Contains(TCPFlagSyn) {
+		return false
+	}
+	if offset := int(b.DataOffset()); offset < TCPMinimumSize || offset > len(b) {
+		return false
+	}
+	changed := false
+	options := b.Options()
+	for i := 0; i+TCPOptionMSSLength <= len(options); {
+		switch options[i] {
+		case TCPOptionEOL:
+			return changed
+		case TCPOptionNOP:
+			i++
+			continue
+		}
+		length := int(options[i+1])
+		if length < 2 {
+			break
+		}
+		if options[i] == TCPOptionMSS && length == TCPOptionMSSLength {
+			old := binary.BigEndian.Uint16(options[i+2:])
+			if old > maxMSS {
+				binary.BigEndian.PutUint16(options[i+2:], maxMSS)
+				updated := maxMSS
+				if i%2 != 0 {
+					old = bits.ReverseBytes16(old)
+					updated = bits.ReverseBytes16(updated)
+				}
+				b.SetChecksum(^checksumUpdate2ByteAlignedUint16(^b.Checksum(), old, updated))
+				changed = true
+			}
+		}
+		i += length
+	}
+	return changed
 }
 
 // ParsedOptions returns a TCPOptions structure which parses and caches the TCP
