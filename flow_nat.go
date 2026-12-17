@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"maps"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -158,9 +159,7 @@ func (n *portNAT) delete(key flowKey, flow *forwardFlow) {
 		delete(shard.flows, key)
 		if shard.peak > mapShrinkThreshold && len(shard.flows) <= shard.peak/mapShrinkRatio {
 			flows := make(map[flowKey]*forwardFlow, len(shard.flows))
-			for remainingKey, remainingFlow := range shard.flows {
-				flows[remainingKey] = remainingFlow
-			}
+			maps.Copy(flows, shard.flows)
 			shard.flows = flows
 			shard.peak = len(flows)
 		}
@@ -361,9 +360,7 @@ func (n *portNAT) release(flow *forwardFlow) {
 	delete(n.selectors, flow.selectorKey)
 	if n.selectorsPeak > mapShrinkThreshold && len(n.selectors) <= n.selectorsPeak/mapShrinkRatio {
 		selectors := make(map[natSelectorKey]*natSelector, len(n.selectors))
-		for key, selector := range n.selectors {
-			selectors[key] = selector
-		}
+		maps.Copy(selectors, n.selectors)
 		n.selectors = selectors
 		n.selectorsPeak = len(selectors)
 	}
@@ -371,9 +368,7 @@ func (n *portNAT) release(flow *forwardFlow) {
 		delete(n.mappings, mapping.key)
 		if n.mappingsPeak > mapShrinkThreshold && len(n.mappings) <= n.mappingsPeak/mapShrinkRatio {
 			mappings := make(map[natMappingKey]*natMapping, len(n.mappings))
-			for key, existing := range n.mappings {
-				mappings[key] = existing
-			}
+			maps.Copy(mappings, n.mappings)
 			n.mappings = mappings
 			n.mappingsPeak = len(mappings)
 		}
