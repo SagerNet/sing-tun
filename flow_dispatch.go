@@ -1155,9 +1155,7 @@ func (s *ForwardStage) sweep(now int64) {
 	}
 	if s.tablePeak > mapShrinkThreshold && len(s.table) <= s.tablePeak/mapShrinkRatio {
 		table := make(map[flowKey]*flowEntry, len(s.table))
-		for key, entry := range s.table {
-			table[key] = entry
-		}
+		maps.Copy(table, s.table)
 		s.table = table
 		s.tablePeak = len(table)
 	}
