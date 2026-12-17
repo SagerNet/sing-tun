@@ -7,13 +7,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 type UDPEgressConn struct {
 	anchor    *net.UDPConn
+	writer    N.PacketBatchWriter
 	pool      *UDPEgressPool
 	closeOnce sync.Once
 }
@@ -31,7 +35,11 @@ type udpEgressPacket struct {
 }
 
 func NewUDPEgressConn(anchor *net.UDPConn, pool *UDPEgressPool) *UDPEgressConn {
-	return &UDPEgressConn{anchor: anchor, pool: pool}
+	return &UDPEgressConn{
+		anchor: anchor,
+		writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(anchor)),
+		pool:   pool,
+	}
 }
 
 func (p *UDPEgressPool) ReceiveEgress(buffer []byte) (int, netip.AddrPort, error) {
@@ -111,6 +119,36 @@ func (c *UDPEgressConn) ReadFromUDPAddrPort(buffer []byte) (int, netip.AddrPort,
 	return c.pool.readFrom(c.anchor, buffer)
 }
 
+func (c *UDPEgressConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	n, source, err := c.ReadFromUDPAddrPort(buffer.FreeBytes())
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	buffer.Truncate(n)
+	return M.SocksaddrFromNetIP(source).Unwrap(), nil
+}
+
+func (c *UDPEgressConn) ReadPacketBatches(mtu int, handle func([]N.PacketBuffer)) error {
+	var access sync.Mutex
+	deliver := func(packets []N.PacketBuffer) {
+		access.Lock()
+		handle(packets)
+		access.Unlock()
+	}
+	var readers sync.WaitGroup
+	c.pool.access.Lock()
+	c.pool.attachLocked(func(member *udpEgressMember) {
+		readers.Go(func() {
+			bufio.ReadPacketBatches(bufio.NewPacketConn(member.conn), mtu, deliver)
+		})
+	})
+	c.pool.access.Unlock()
+	err := bufio.ReadPacketBatches(bufio.NewPacketConn(c.anchor), mtu, deliver)
+	c.pool.Close()
+	readers.Wait()
+	return err
+}
+
 func (c *UDPEgressConn) WriteTo(buffer []byte, addr net.Addr) (int, error) {
 	destination := M.SocksaddrFromNet(addr)
 	if !destination.IsIP() {
@@ -125,6 +163,44 @@ func (c *UDPEgressConn) WriteToUDPAddrPort(buffer []byte, destination netip.Addr
 		return memberConn.WriteToUDPAddrPort(buffer, destination)
 	}
 	return c.anchor.WriteToUDPAddrPort(buffer, destination)
+}
+
+func (c *UDPEgressConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	return common.Error(c.WriteToUDPAddrPort(buffer.Bytes(), destination.AddrPort()))
+}
+
+func (c *UDPEgressConn) batchWriter(destination M.Socksaddr) N.PacketBatchWriter {
+	if member := c.pool.lookup(destination.AddrPort()); member != nil {
+		return member.writer
+	}
+	return c.writer
+}
+
+func (c *UDPEgressConn) SendPacketBatch(packets []*buf.Buffer, destination M.Socksaddr) error {
+	return bufio.SendPacketBatch(c.batchWriter(destination), packets, destination)
+}
+
+func (c *UDPEgressConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	var messageTooLongErr error
+	for len(buffers) > 0 {
+		writer := c.batchWriter(destinations[0])
+		count := 1
+		for count < len(buffers) && c.batchWriter(destinations[count]) == writer {
+			count++
+		}
+		err := writer.WritePacketBatch(buffers[:count], destinations[:count])
+		buffers, destinations = buffers[count:], destinations[count:]
+		if err != nil {
+			if N.IsPacketTooBig(err) {
+				messageTooLongErr = err
+				continue
+			}
+			buf.ReleaseMulti(buffers)
+			return err
+		}
+	}
+	return messageTooLongErr
 }
 
 func (c *UDPEgressConn) LocalAddr() net.Addr {

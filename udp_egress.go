@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -49,10 +50,9 @@ type udpEgressSpec struct {
 }
 
 type udpEgressMember struct {
-	prefix     netip.Prefix
-	conn       *net.UDPConn
-	socketOnce sync.Once
-	socket     N.UDPSocket
+	prefix netip.Prefix
+	conn   *net.UDPConn
+	writer N.PacketBatchWriter
 }
 
 func NewUDPEgressPool(options UDPEgressPoolOptions) *UDPEgressPool {
@@ -197,6 +197,7 @@ func (p *UDPEgressPool) rebuildLocked() {
 		member := &udpEgressMember{
 			prefix: spec.prefix.Masked(),
 			conn:   memberConn,
+			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(memberConn)),
 		}
 		p.members[spec] = member
 		if p.onMember != nil {
