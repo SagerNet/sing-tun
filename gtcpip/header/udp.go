@@ -80,6 +80,14 @@ func (b UDP) Length() uint16 {
 	return binary.BigEndian.Uint16(b[udpLength:])
 }
 
+func (b UDP) IsValid(pktSize int) bool {
+	if len(b) < UDPMinimumSize {
+		return false
+	}
+	length := int(b.Length())
+	return length >= UDPMinimumSize && length <= pktSize
+}
+
 // Payload returns the data contained in the UDP datagram.
 func (b UDP) Payload() []byte {
 	return b[UDPMinimumSize:]
@@ -116,6 +124,16 @@ func (b UDP) CalculateChecksum(partialChecksum uint16) uint16 {
 	return checksum.Fold(uint64(partialChecksum) +
 		uint64(binary.BigEndian.Uint32(b[udpSrcPort:])) +
 		uint64(binary.BigEndian.Uint16(b[udpLength:])))
+}
+
+func (b UDP) SetChecksumFromPayload(src, dst []byte) {
+	length := b.Length()
+	pseudo := PseudoHeaderChecksum(UDPProtocolNumber, src, dst, length)
+	sum := ^checksum.Checksum(b[UDPMinimumSize:length], b.CalculateChecksum(pseudo))
+	if sum == 0 {
+		sum = 0xffff
+	}
+	b.SetChecksum(sum)
 }
 
 // IsChecksumValid returns true iff the UDP header's checksum is valid.
@@ -169,7 +187,7 @@ func (b UDP) UpdateChecksumPseudoHeaderAddress(old, new tcpip.Address, fullCheck
 //
 // UDPValid corresponds to net/netfilter/nf_conntrack_proto_udp.c:udp_error.
 func UDPValid(hdr UDP, payloadChecksum func() uint16, payloadSize uint16, netProto tcpip.NetworkProtocolNumber, srcAddr, dstAddr tcpip.Address, skipChecksumValidation bool) (lengthValid, csumValid bool) {
-	if length := hdr.Length(); length > payloadSize+UDPMinimumSize || length < UDPMinimumSize {
+	if !hdr.IsValid(int(payloadSize) + UDPMinimumSize) {
 		return false, false
 	}
 

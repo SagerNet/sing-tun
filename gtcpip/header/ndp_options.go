@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip"
@@ -42,6 +44,8 @@ const (
 	// option, as per RFC 4861 section 4.6.2.
 	ndpPrefixInformationType ndpOptionIdentifier = 3
 
+	ndpMTUOptionType ndpOptionIdentifier = 5
+
 	// ndpNonceOptionType is the type of the Nonce option, as per
 	// RFC 3971 section 5.3.2.
 	ndpNonceOptionType ndpOptionIdentifier = 14
@@ -60,10 +64,16 @@ const (
 	// Address option for an Ethernet address.
 	NDPLinkLayerAddressSize = 8
 
+	ndpMTUOptionLength = 6
+	ndpMTUOptionOffset = 2
+
+	NDPRecursiveDNSServerHeaderSize = 2 + ndpRecursiveDNSServerAddressesOffset
+	NDPDNSSearchListHeaderSize      = 2 + ndpDNSSearchListDomainNamesOffset
+
 	// ndpPrefixInformationLength is the expected length, in bytes, of the
 	// body of an NDP Prefix Information option, as per RFC 4861 section
 	// 4.6.2 which specifies that the Length field is 4. Given this, the
-	// expected length, in bytes, is 30 because 4 * lengthByteUnits (8) - 2
+	// expected length, in bytes, is 30 because 4 * NDPOptionLengthUnit (8) - 2
 	// (Type & Length) = 30.
 	ndpPrefixInformationLength = 30
 
@@ -144,10 +154,11 @@ const (
 	// label AND label length octet, as per RFC 1035 section 3.1.
 	maxDomainNameLength = 255
 
-	// lengthByteUnits is the multiplier factor for the Length field of an
+	// NDPOptionLengthUnit is the multiplier factor for the Length field of an
 	// NDP option. That is, the length field for NDP options is in units of
 	// 8 octets, as per RFC 4861 section 4.6.
-	lengthByteUnits = 8
+	NDPOptionLengthUnit = 8
+	NDPOptionMaxLength  = math.MaxUint8 * NDPOptionLengthUnit
 
 	// NDPInfiniteLifetime is a value that represents infinity for the
 	// 4-byte lifetime fields found in various NDP options. Its value is
@@ -216,7 +227,7 @@ func (i *NDPOptionIterator) Next() (NDPOption, bool, error) {
 		}
 
 		// Get the body.
-		numBytes := int(length) * lengthByteUnits
+		numBytes := int(length) * NDPOptionLengthUnit
 		numBodyBytes := numBytes - 2
 		body := i.opts.Next(numBodyBytes)
 		if len(body) < numBodyBytes {
@@ -229,6 +240,12 @@ func (i *NDPOptionIterator) Next() (NDPOption, bool, error) {
 
 		case ndpTargetLinkLayerAddressOptionType:
 			return NDPTargetLinkLayerAddressOption(body), false, nil
+
+		case ndpMTUOptionType:
+			if numBodyBytes != ndpMTUOptionLength {
+				return nil, true, fmt.Errorf("got %d bytes for NDP MTU option's body, expected %d bytes: %w", numBodyBytes, ndpMTUOptionLength, ErrNDPOptMalformedBody)
+			}
+			return NDPMTUOption(binary.BigEndian.Uint32(body[ndpMTUOptionOffset:])), false, nil
 
 		case ndpNonceOptionType:
 			return NDPNonceOption(body), false, nil
@@ -323,7 +340,7 @@ func (b NDPOptions) Serialize(s NDPOptionsSerializer) int {
 	done := 0
 
 	for _, o := range s {
-		l := paddedLength(o)
+		l := NDPOptionLength(o)
 
 		if l == 0 {
 			continue
@@ -331,9 +348,9 @@ func (b NDPOptions) Serialize(s NDPOptionsSerializer) int {
 
 		b[0] = byte(o.kind())
 
-		// We know this safe because paddedLength would have returned
-		// 0 if o had an invalid length (> 255 * lengthByteUnits).
-		b[1] = uint8(l / lengthByteUnits)
+		// We know this safe because NDPOptionLength would have returned
+		// 0 if o had an invalid length (> 255 * NDPOptionLengthUnit).
+		b[1] = uint8(l / NDPOptionLengthUnit)
 
 		// Serialize NDP option body.
 		used := o.serializeInto(b[2:])
@@ -375,44 +392,18 @@ type NDPOption interface {
 	serializeInto([]byte) int
 }
 
-// paddedLength returns the length of o, in bytes, with any padding bytes, if
+// NDPOptionLength returns the length of o, in bytes, with any padding bytes, if
 // required.
-func paddedLength(o NDPOption) int {
+func NDPOptionLength(o NDPOption) int {
 	l := o.length()
-
-	if l == 0 {
+	if l == 0 || l+2 > NDPOptionMaxLength {
 		return 0
 	}
+	return ndpPaddedLength(l + 2)
+}
 
-	// Length excludes the 2 Type and Length bytes.
-	l += 2
-
-	// Add extra bytes if needed to make sure the option is
-	// lengthByteUnits-byte aligned. We do this by adding lengthByteUnits-1
-	// to l and then stripping off the last few LSBits from l. This will
-	// make sure that l is rounded up to the nearest unit of
-	// lengthByteUnits. This works since lengthByteUnits is a power of 2
-	// (= 8).
-	mask := lengthByteUnits - 1
-	l += mask
-	l &^= mask
-
-	if l/lengthByteUnits > 255 {
-		// Should never happen because an option can only have a max
-		// value of 255 for its Length field, so just return 0 so this
-		// option does not get serialized.
-		//
-		// Returning 0 here will make sure that this option does not get
-		// serialized when NDPOptions.Serialize is called with the
-		// NDPOptionsSerializer that holds this option, effectively
-		// skipping this option during serialization. Also note that
-		// a value of zero for the Length field in an NDP option is
-		// invalid so this is another sign to the caller that this NDP
-		// option is malformed, as per RFC 4861 section 4.6.
-		return 0
-	}
-
-	return l
+func ndpPaddedLength(length int) int {
+	return (length + NDPOptionLengthUnit - 1) &^ (NDPOptionLengthUnit - 1)
 }
 
 // NDPOptionsSerializer is a serializer for NDP options.
@@ -423,7 +414,7 @@ func (b NDPOptionsSerializer) Length() int {
 	l := 0
 
 	for _, o := range b {
-		l += paddedLength(o)
+		l += NDPOptionLength(o)
 	}
 
 	return l
@@ -432,7 +423,7 @@ func (b NDPOptionsSerializer) Length() int {
 // NDPNonceOption is the NDP Nonce Option as defined by RFC 3971 section 5.3.2.
 //
 // It is the first X bytes following the NDP option's Type and Length field
-// where X is the value in Length multiplied by lengthByteUnits - 2 bytes.
+// where X is the value in Length multiplied by NDPOptionLengthUnit - 2 bytes.
 type NDPNonceOption []byte
 
 // kind implements NDPOption.
@@ -464,7 +455,7 @@ func (o NDPNonceOption) Nonce() []byte {
 // as defined by RFC 4861 section 4.6.1.
 //
 // It is the first X bytes following the NDP option's Type and Length field
-// where X is the value in Length multiplied by lengthByteUnits - 2 bytes.
+// where X is the value in Length multiplied by NDPOptionLengthUnit - 2 bytes.
 type NDPSourceLinkLayerAddressOption tcpip.LinkAddress
 
 // kind implements NDPOption.
@@ -504,7 +495,7 @@ func (o NDPSourceLinkLayerAddressOption) EthernetAddress() tcpip.LinkAddress {
 // as defined by RFC 4861 section 4.6.1.
 //
 // It is the first X bytes following the NDP option's Type and Length field
-// where X is the value in Length multiplied by lengthByteUnits - 2 bytes.
+// where X is the value in Length multiplied by NDPOptionLengthUnit - 2 bytes.
 type NDPTargetLinkLayerAddressOption tcpip.LinkAddress
 
 // kind implements NDPOption.
@@ -546,6 +537,21 @@ func (o NDPTargetLinkLayerAddressOption) EthernetAddress() tcpip.LinkAddress {
 // The length, in bytes, of a valid NDP Prefix Information option body MUST be
 // ndpPrefixInformationLength bytes.
 type NDPPrefixInformation []byte
+
+func NewNDPPrefixInformation(prefix netip.Prefix, onLink, autonomous bool, valid, preferred time.Duration) NDPPrefixInformation {
+	o := make(NDPPrefixInformation, ndpPrefixInformationLength)
+	o[ndpPrefixInformationPrefixLengthOffset] = uint8(prefix.Bits())
+	if onLink {
+		o[ndpPrefixInformationFlagsOffset] |= ndpPrefixInformationOnLinkFlagMask
+	}
+	if autonomous {
+		o[ndpPrefixInformationFlagsOffset] |= ndpPrefixInformationAutoAddrConfFlagMask
+	}
+	binary.BigEndian.PutUint32(o[ndpPrefixInformationValidLifetimeOffset:], uint32(valid/time.Second))
+	binary.BigEndian.PutUint32(o[ndpPrefixInformationPreferredLifetimeOffset:], uint32(preferred/time.Second))
+	copy(o[ndpPrefixInformationPrefixOffset:], prefix.Masked().Addr().AsSlice())
+	return o
+}
 
 // kind implements NDPOption.
 func (o NDPPrefixInformation) kind() ndpOptionIdentifier {
@@ -658,6 +664,26 @@ func (o NDPPrefixInformation) Subnet() tcpip.Subnet {
 	return addrWithPrefix.Subnet()
 }
 
+type NDPMTUOption uint32
+
+func (NDPMTUOption) kind() ndpOptionIdentifier {
+	return ndpMTUOptionType
+}
+
+func (NDPMTUOption) length() int {
+	return ndpMTUOptionLength
+}
+
+func (o NDPMTUOption) serializeInto(b []byte) int {
+	clear(b[:ndpMTUOptionOffset])
+	binary.BigEndian.PutUint32(b[ndpMTUOptionOffset:], uint32(o))
+	return ndpMTUOptionLength
+}
+
+func (o NDPMTUOption) String() string {
+	return fmt.Sprintf("%T(%d)", o, o)
+}
+
 // NDPRecursiveDNSServer is the NDP Recursive DNS Server option, as defined by
 // RFC 8106 section 5.1.
 //
@@ -667,6 +693,15 @@ func (o NDPPrefixInformation) Subnet() tcpip.Subnet {
 //
 //	(Length - ndpRecursiveDNSServerAddressesOffset) % IPv6AddressSize == 0
 type NDPRecursiveDNSServer []byte
+
+func NewNDPRecursiveDNSServer(addresses []netip.Addr, lifetime time.Duration) NDPRecursiveDNSServer {
+	o := make(NDPRecursiveDNSServer, ndpRecursiveDNSServerAddressesOffset+len(addresses)*IPv6AddressSize)
+	binary.BigEndian.PutUint32(o[ndpRecursiveDNSServerLifetimeOffset:], uint32(lifetime/time.Second))
+	for i, address := range addresses {
+		copy(o[ndpRecursiveDNSServerAddressesOffset+i*IPv6AddressSize:], address.AsSlice())
+	}
+	return o
+}
 
 // Type returns the type of an NDP Recursive DNS Server option.
 //
@@ -719,7 +754,8 @@ func (o NDPRecursiveDNSServer) Lifetime() time.Duration {
 // Note, the addresses MAY be link-local addresses.
 func (o NDPRecursiveDNSServer) Addresses() ([]tcpip.Address, error) {
 	var addrs []tcpip.Address
-	return addrs, o.iterAddresses(func(addr tcpip.Address) { addrs = append(addrs, addr) })
+	err := o.iterAddresses(func(addr tcpip.Address) { addrs = append(addrs, addr) })
+	return addrs, err
 }
 
 // checkAddresses iterates over the addresses in an NDP Recursive DNS Server
@@ -734,7 +770,7 @@ func (o NDPRecursiveDNSServer) checkAddresses() error {
 // Note, the addresses MAY be link-local addresses.
 func (o NDPRecursiveDNSServer) iterAddresses(fn func(tcpip.Address)) error {
 	if l := len(o); l < minNDPRecursiveDNSServerBodySize {
-		return fmt.Errorf("got %d bytes for NDP Recursive DNS Server option's body, expected at least %d bytes: %w", l, minNDPRecursiveDNSServerBodySize, io.ErrUnexpectedEOF)
+		return fmt.Errorf("got %d bytes for NDP Recursive DNS Server option's body, expected at least %d bytes: %w: %w", l, minNDPRecursiveDNSServerBodySize, ErrNDPOptMalformedBody, io.ErrUnexpectedEOF)
 	}
 
 	o = o[ndpRecursiveDNSServerAddressesOffset:]
@@ -762,6 +798,23 @@ func (o NDPRecursiveDNSServer) iterAddresses(fn func(tcpip.Address)) error {
 // NDPDNSSearchList is the NDP DNS Search List option, as defined by
 // RFC 8106 section 5.2.
 type NDPDNSSearchList []byte
+
+func NewNDPDNSSearchList(domains []string, lifetime time.Duration) NDPDNSSearchList {
+	length := NDPDNSSearchListHeaderSize
+	for _, domain := range domains {
+		length += len(strings.TrimSuffix(domain, ".")) + 2
+	}
+	o := make(NDPDNSSearchList, ndpDNSSearchListDomainNamesOffset, ndpPaddedLength(length)-2)
+	binary.BigEndian.PutUint32(o[ndpDNSSearchListLifetimeOffset:], uint32(lifetime/time.Second))
+	for _, domain := range domains {
+		for label := range strings.SplitSeq(strings.TrimSuffix(domain, "."), ".") {
+			o = append(o, byte(len(label)))
+			o = append(o, label...)
+		}
+		o = append(o, 0)
+	}
+	return o[:cap(o)]
+}
 
 // kind implements NDPOption.
 func (o NDPDNSSearchList) kind() ndpOptionIdentifier {
@@ -809,7 +862,8 @@ func (o NDPDNSSearchList) Lifetime() time.Duration {
 // 3.1 and return a list of strings, with all domain names in lower case.
 func (o NDPDNSSearchList) DomainNames() ([]string, error) {
 	var domainNames []string
-	return domainNames, o.iterDomainNames(func(domainName string) { domainNames = append(domainNames, domainName) })
+	err := o.iterDomainNames(func(domainName string) { domainNames = append(domainNames, domainName) })
+	return domainNames, err
 }
 
 // checkDomainNames iterates over the domain names in an NDP DNS Search List
@@ -822,7 +876,7 @@ func (o NDPDNSSearchList) checkDomainNames() error {
 // option and calls a function with each valid domain name.
 func (o NDPDNSSearchList) iterDomainNames(fn func(string)) error {
 	if l := len(o); l < minNDPDNSSearchListBodySize {
-		return fmt.Errorf("got %d bytes for NDP DNS Search List  option's body, expected at least %d bytes: %w", l, minNDPDNSSearchListBodySize, io.ErrUnexpectedEOF)
+		return fmt.Errorf("got %d bytes for NDP DNS Search List option's body, expected at least %d bytes: %w: %w", l, minNDPDNSSearchListBodySize, ErrNDPOptMalformedBody, io.ErrUnexpectedEOF)
 	}
 
 	var searchList bytes.Reader
@@ -848,7 +902,7 @@ func (o NDPDNSSearchList) iterDomainNames(fn func(string)) error {
 				// We use io.ErrUnexpectedEOF as exhausting the buffer is unexpected
 				// once we start parsing a domain name; we expect the buffer to contain
 				// enough bytes for the whole domain name.
-				return fmt.Errorf("unexpected exhausted buffer while parsing a new label for a domain from NDP Search List option: %w", io.ErrUnexpectedEOF)
+				return fmt.Errorf("unexpected exhausted buffer while parsing a new label for a domain from NDP Search List option: %w: %w", ErrNDPOptMalformedBody, io.ErrUnexpectedEOF)
 			}
 			labelLen := int(labelLenByte)
 
@@ -884,27 +938,11 @@ func (o NDPDNSSearchList) iterDomainNames(fn func(string)) error {
 						panic(fmt.Sprintf("unexpected error when reading domain name's label: %s", err))
 					}
 
-					return fmt.Errorf("read %d out of %d bytes for a domain name's label from NDP Search List option: %w", i, labelLen, io.ErrUnexpectedEOF)
+					return fmt.Errorf("read %d out of %d bytes for a domain name's label from NDP Search List option: %w: %w", i, labelLen, ErrNDPOptMalformedBody, io.ErrUnexpectedEOF)
 				}
 
-				// As per RFC 1035 section 2.3.1:
-				//  1) the label must only contain ASCII include letters, digits and
-				//     hyphens
-				//  2) the first character in a label must be a letter
-				//  3) the last letter in a label must be a letter or digit
-
-				if !isLetter(b) {
-					if i == 0 {
-						return fmt.Errorf("first character of a domain name's label in an NDP Search List option must be a letter, got character code = %d: %w", b, ErrNDPOptMalformedBody)
-					}
-
-					if b == '-' {
-						if i == labelLen-1 {
-							return fmt.Errorf("last character of a domain name's label in an NDP Search List option must not be a hyphen (-): %w", ErrNDPOptMalformedBody)
-						}
-					} else if !isDigit(b) {
-						return fmt.Errorf("domain name's label in an NDP Search List option may only contain letters, digits and hyphens, got character code = %d: %w", b, ErrNDPOptMalformedBody)
-					}
+				if !isLetter(b) && !isDigit(b) && (b != '-' || i == 0 || i == labelLen-1) {
+					return fmt.Errorf("invalid character %q in an NDP Search List label: %w", b, ErrNDPOptMalformedBody)
 				}
 
 				// If b is an upper case character, make it lower case.
@@ -981,6 +1019,16 @@ const (
 // RFC 4191 section 2.3.
 type NDPRouteInformation []byte
 
+func NewNDPRouteInformation(prefix netip.Prefix, preference NDPRoutePreference, lifetime time.Duration) NDPRouteInformation {
+	units := (prefix.Bits() + 63) / 64
+	o := make(NDPRouteInformation, ndpRouteInformationRoutePrefixIdx+units*NDPOptionLengthUnit)
+	o[ndpRouteInformationPrefixLengthIdx] = uint8(prefix.Bits())
+	o[ndpRouteInformationFlagsIdx] = byte(preference) << ndpRouteInformationPrfShift
+	binary.BigEndian.PutUint32(o[ndpRouteInformationRouteLifetimeIdx:], uint32(lifetime/time.Second))
+	copy(o[ndpRouteInformationRoutePrefixIdx:], prefix.Masked().Addr().AsSlice())
+	return o
+}
+
 func (NDPRouteInformation) kind() ndpOptionIdentifier {
 	return ndpRouteInformationType
 }
@@ -1019,20 +1067,14 @@ func (o NDPRouteInformation) RouteLifetime() time.Duration {
 
 // Prefix returns the prefix of the destination subnet this route is for.
 func (o NDPRouteInformation) Prefix() (tcpip.Subnet, error) {
-	prefixLength := int(o.PrefixLength())
-	if max := IPv6AddressSize * 8; prefixLength > max {
-		return tcpip.Subnet{}, fmt.Errorf("got prefix length = %d, want <= %d", prefixLength, max)
-	}
-
-	prefix := o[ndpRouteInformationRoutePrefixIdx:]
-	var addrBytes [IPv6AddressSize]byte
-	if n := copy(addrBytes[:], prefix); n != len(prefix) {
-		panic(fmt.Sprintf("got copy(addrBytes, prefix) = %d, want = %d", n, len(prefix)))
+	prefix := o.NetipPrefix()
+	if !prefix.IsValid() {
+		return tcpip.Subnet{}, fmt.Errorf("got prefix length = %d, want <= %d", o.PrefixLength(), IPv6AddressSizeBits)
 	}
 
 	return tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFrom16(addrBytes),
-		PrefixLen: prefixLength,
+		Address:   tcpip.AddrFrom16(prefix.Addr().As16()),
+		PrefixLen: prefix.Bits(),
 	}.Subnet(), nil
 }
 
@@ -1055,7 +1097,7 @@ func (o NDPRouteInformation) hasError() error {
 	//               then Length must be 2 or 3.  If Prefix Length is zero,
 	//               then Length must be 1, 2, or 3.
 	l += 2 // Add 2 bytes for the type and length bytes.
-	lengthField := l / lengthByteUnits
+	lengthField := l / NDPOptionLengthUnit
 	if prefixLength > 64 {
 		if lengthField != 3 {
 			return fmt.Errorf("Length field must be 3 when Prefix Length (%d) is > 64 (got = %d): %w", prefixLength, lengthField, ErrNDPOptMalformedBody)

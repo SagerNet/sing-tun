@@ -92,6 +92,8 @@ const (
 	// IPv6ProtocolNumber is IPv6's network protocol number.
 	IPv6ProtocolNumber tcpip.NetworkProtocolNumber = 0x86dd
 
+	IPv6EncapsulationProtocolNumber = 41
+
 	// IPv6Version is the version of the ipv6 protocol.
 	IPv6Version = 6
 
@@ -299,6 +301,22 @@ func (b IPv6) Encode(i *IPv6Fields) {
 	b[IPv6NextHeaderOffset] = nextHeader
 }
 
+func (b IPv6) EncodeNDP(src, dst netip.Addr) {
+	b.Encode(&IPv6Fields{
+		PayloadLength:     uint16(len(b) - IPv6MinimumSize),
+		TransportProtocol: ICMPv6ProtocolNumber,
+		HopLimit:          NDPHopLimit,
+		SrcAddr:           src,
+		DstAddr:           dst,
+	})
+	message := ICMPv6(b.Payload())
+	message.SetChecksum(ICMPv6Checksum(ICMPv6ChecksumParams{
+		Header: message,
+		Src:    b.SourceAddressSlice(),
+		Dst:    b.DestinationAddressSlice(),
+	}))
+}
+
 // IsValid performs basic validation on the packet.
 func (b IPv6) IsValid(pktSize int) bool {
 	if len(b) < IPv6MinimumSize {
@@ -397,18 +415,7 @@ func EthernetAddressToModifiedEUI64(linkAddr tcpip.LinkAddress) [IIDSize]byte {
 // LinkLocalAddr computes the default IPv6 link-local address from a link-layer
 // (MAC) address.
 func LinkLocalAddr(linkAddr tcpip.LinkAddress) tcpip.Address {
-	// Convert a 48-bit MAC to a modified EUI-64 and then prepend the
-	// link-local header, FE80::.
-	//
-	// The conversion is very nearly:
-	//	aa:bb:cc:dd:ee:ff => FE80::Aabb:ccFF:FEdd:eeff
-	// Note the capital A. The conversion aa->Aa involves a bit flip.
-	lladdrb := [IPv6AddressSize]byte{
-		0: 0xFE,
-		1: 0x80,
-	}
-	EthernetAdddressToModifiedEUI64IntoBuf(linkAddr, lladdrb[IIDOffsetInIPv6Address:])
-	return tcpip.AddrFrom16(lladdrb)
+	return tcpip.AddrFrom16(LinkLocalAddrWithIID(EthernetAddressToModifiedEUI64(linkAddr)).As16())
 }
 
 // IsV6LinkLocalUnicastAddress returns true iff the provided address is an IPv6

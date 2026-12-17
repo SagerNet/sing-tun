@@ -41,6 +41,9 @@ const (
 	// ICMPv6ProtocolNumber is the ICMP transport protocol number.
 	ICMPv6ProtocolNumber tcpip.TransportProtocolNumber = 58
 
+	ICMPv6RouterSolicitMinimumSize = ICMPv6HeaderSize + NDPRSMinimumSize
+	ICMPv6RouterAdvertMinimumSize  = ICMPv6HeaderSize + NDPRAMinimumSize
+
 	// ICMPv6NeighborSolicitMinimumSize is the minimum size of a
 	// neighbor solicitation packet.
 	ICMPv6NeighborSolicitMinimumSize = ICMPv6HeaderSize + NDPNSMinimumSize
