@@ -149,6 +149,8 @@ const (
 	// IPv4ProtocolNumber is IPv4's network protocol number.
 	IPv4ProtocolNumber tcpip.NetworkProtocolNumber = 0x0800
 
+	IPv4EncapsulationProtocolNumber = 4
+
 	// IPv4Version is the version of the IPv4 protocol.
 	IPv4Version = 4
 
@@ -263,6 +265,31 @@ func IPVersion(b []byte) int {
 	return int(b[versIHL] >> ipVersionShift)
 }
 
+func IPPacketLength(packet []byte) int {
+	switch IPVersion(packet) {
+	case IPv4Version:
+		if ip := IPv4(packet); ip.IsValid(len(packet)) {
+			return int(ip.TotalLength())
+		}
+	case IPv6Version:
+		if ip := IPv6(packet); ip.IsValid(len(packet)) {
+			return IPv6MinimumSize + int(ip.PayloadLength())
+		}
+	}
+	return 0
+}
+
+func IPEncapsulationProtocol(packet []byte) uint8 {
+	switch IPVersion(packet) {
+	case IPv4Version:
+		return IPv4EncapsulationProtocolNumber
+	case IPv6Version:
+		return IPv6EncapsulationProtocolNumber
+	default:
+		return 0
+	}
+}
+
 // RFC 791 page 11 shows the header length (IHL) is in the lower 4 bits
 // of the first byte, and is counted in multiples of 4 bytes.
 //
@@ -321,6 +348,10 @@ func (b IPv4) FlagsDarwinRaw() uint8 {
 // More returns whether the more fragments flag is set.
 func (b IPv4) More() bool {
 	return b.Flags()&IPv4FlagMoreFragments != 0
+}
+
+func (b IPv4) IsFragment() bool {
+	return b.More() || b.FragmentOffset() != 0
 }
 
 // TTL returns the "TTL" field of the IPv4 header.

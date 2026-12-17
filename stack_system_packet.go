@@ -24,12 +24,6 @@ func PacketFillHeader(packet []byte, ipVersion int) {
 }
 
 func PacketDestination(packet []byte) netip.Addr {
-	switch ipVersion := header.IPVersion(packet); ipVersion {
-	case header.IPv4Version:
-		return header.IPv4(packet).DestinationAddr()
-	case header.IPv6Version:
-		return header.IPv6(packet).DestinationAddr()
-	default:
-		return netip.Addr{}
-	}
+	_, destination := header.IPAddresses(packet)
+	return destination
 }
