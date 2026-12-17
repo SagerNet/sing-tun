@@ -47,12 +47,7 @@ func prepareKernelNetif(t *testing.T, options *Options) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var index int
-	_, err = fmt.Sscanf(options.Name, "utun%d", &index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := &unix.SockaddrCtl{ID: controlInfo.Id, Unit: uint32(index + 1)}
+	address := &unix.SockaddrCtl{ID: controlInfo.Id}
 	err = unix.Bind(socketFD, address)
 	if err != nil {
 		t.Fatal(err)

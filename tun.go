@@ -31,7 +31,7 @@ type Tun interface {
 	Name() (string, error)
 	Start() error
 	Close() error
-	UpdateRouteOptions(tunOptions Options) error
+	UpdateOptions(tunOptions Options) error
 }
 
 type WinTun interface {
@@ -192,61 +192,52 @@ func (o *Options) Inet6DNSAddress() ([]netip.Addr, error) {
 }
 
 func (o *Options) Inet4GatewayAddr() netip.Addr {
-	if o.Inet4Gateway.IsValid() {
-		return o.Inet4Gateway
-	}
-	if len(o.Inet4Address) > 0 {
-		switch runtime.GOOS {
-		case "android":
-		case "linux":
-			if HasNextAddress(o.Inet4Address[0], 1) {
-				return o.Inet4Address[0].Addr().Next()
-			}
-		case "darwin":
-			return o.Inet4Address[0].Addr()
-		default:
-			if !o.InterfaceScope {
-				if HasNextAddress(o.Inet4Address[0], 1) {
-					return o.Inet4Address[0].Addr().Next()
-				} else {
-					return o.Inet4Address[0].Addr()
-				}
-			}
-		}
-	}
-	return netip.IPv4Unspecified()
+	return o.gatewayAddr(o.Inet4Gateway, o.Inet4Address, netip.IPv4Unspecified())
 }
 
 func (o *Options) Inet6GatewayAddr() netip.Addr {
-	if o.Inet6Gateway.IsValid() {
-		return o.Inet6Gateway
+	return o.gatewayAddr(o.Inet6Gateway, o.Inet6Address, netip.IPv6Unspecified())
+}
+
+func (o *Options) gatewayAddr(gateway netip.Addr, addresses []netip.Prefix, unspecified netip.Addr) netip.Addr {
+	if gateway.IsValid() {
+		return gateway
 	}
-	if len(o.Inet6Address) > 0 {
-		switch runtime.GOOS {
-		case "android":
-		case "linux":
-			if HasNextAddress(o.Inet6Address[0], 1) {
-				return o.Inet6Address[0].Addr().Next()
-			}
-		case "darwin":
-			return o.Inet6Address[0].Addr()
-		default:
-			if !o.InterfaceScope {
-				if HasNextAddress(o.Inet6Address[0], 1) {
-					return o.Inet6Address[0].Addr().Next()
-				} else {
-					return o.Inet6Address[0].Addr()
-				}
-			}
-		}
+	if o.InterfaceScope || len(addresses) == 0 {
+		return unspecified
 	}
-	return netip.IPv6Unspecified()
+	switch runtime.GOOS {
+	case "android", "darwin", "ios":
+		return unspecified
+	}
+	if HasNextAddress(addresses[0], 1) {
+		return addresses[0].Addr().Next()
+	}
+	if runtime.GOOS == "linux" {
+		return unspecified
+	}
+	return addresses[0].Addr()
+}
+
+func difference[T comparable](values, excluded []T) []T {
+	if len(values) == 0 || len(excluded) == 0 {
+		return values
+	}
+	set := make(map[T]struct{}, len(excluded))
+	for _, value := range excluded {
+		set[value] = struct{}{}
+	}
+	return common.Filter(values, func(value T) bool {
+		_, exists := set[value]
+		return !exists
+	})
 }
 
 func CalculateInterfaceName(name string) (tunName string) {
 	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
-		tunName = "utun"
-	} else if name != "" {
+		return ""
+	}
+	if name != "" {
 		tunName = name
 	} else {
 		tunName = "tun"

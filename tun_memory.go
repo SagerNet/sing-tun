@@ -125,7 +125,7 @@ func (t *MemoryTun) Start() error {
 	return nil
 }
 
-func (t *MemoryTun) UpdateRouteOptions(tunOptions Options) error {
+func (t *MemoryTun) UpdateOptions(tunOptions Options) error {
 	return nil
 }
 
