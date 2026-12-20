@@ -123,6 +123,7 @@ const (
 type goEngine struct {
 	stack                *Go
 	platformIO           goPlatformIO
+	engineTransmits      bool
 	dispatcher           *ForwardDispatcher
 	dispatchStage        *ForwardStage
 	wheel                goWheel
@@ -205,9 +206,11 @@ type goEngine struct {
 }
 
 func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine {
+	_, isFrameIO := platformIO.(*goFrameIO)
 	engine := &goEngine{
 		stack:              stack,
 		platformIO:         platformIO,
+		engineTransmits:    goEngineTransmits || isFrameIO,
 		dispatcher:         stack.dispatcher,
 		epoch:              time.Now(),
 		frames:             make([]goFrame, stack.profile.readBatch),

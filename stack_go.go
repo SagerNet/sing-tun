@@ -93,11 +93,24 @@ func NewGo(options StackOptions) (*Go, error) {
 	if len(options.TunOptions.Inet6Address) > 0 {
 		stack.inet6Address = options.TunOptions.Inet6Address[0].Addr()
 	}
-	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
-	if isMemoryTun {
+	switch device := options.Tun.(type) {
+	case *MemoryTun:
 		stack.validateChecksum = true
 		stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
-			return []goPlatformIO{&goMemoryIO{stack: current, tun: memoryTun, handed: make([]*buf.Buffer, 0, current.profile.readBatch), blocked: make(map[*OutboundQueue]*goBlockedWriters)}}, nil
+			return []goPlatformIO{&goMemoryIO{
+				goLinkIO: goLinkIO{stack: current},
+				tun:      device,
+				handed:   make([]*buf.Buffer, 0, current.profile.readBatch),
+				blocked:  make(map[*OutboundQueue]*goBlockedWriters),
+			}}, nil
+		}
+	case *FrameTun:
+		if stack.mtu == 0 {
+			stack.mtu = device.MTU()
+		}
+		stack.validateChecksum = true
+		stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
+			return []goPlatformIO{newGoFrameIO(current, device)}, nil
 		}
 	}
 	return stack, nil

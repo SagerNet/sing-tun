@@ -1,7 +1,6 @@
 package tun
 
 import (
-	"crypto/rand"
 	"net"
 	"net/netip"
 	"os"
@@ -15,12 +14,6 @@ import (
 const (
 	memoryTunDefaultBatchSize = 128
 	memoryTunMaxPacketSize    = 65535
-)
-
-const (
-	memoryTunOffloadChecksum uint32 = 1 << iota
-	memoryTunOffloadTCPSegmentation
-	memoryTunOffloadUDPSegmentation
 )
 
 type MemoryTunOptions struct {
@@ -43,22 +36,10 @@ type MemoryTunOptions struct {
 }
 
 type MemoryTun struct {
-	mtu              atomic.Int32
-	headroom         int
-	rearSpace        int
+	goLink
 	batchSize        int
 	route            func(packet []byte) *OutboundQueue
 	routeDestination func(destination netip.Addr) *OutboundQueue
-	isLocalAddress   func(address netip.Addr) bool
-	fragmentID       atomic.Uint32
-	ethernet         bool
-	virtioHeader     bool
-	linkHeaderLength int
-	offload          atomic.Uint32
-	gatewayMAC       [header.EthernetAddressSize]byte
-	peerMAC          atomic.Uint64
-	peerMACFixed     bool
-	inet6Prefix      []netip.Prefix
 	platformIO       atomic.Pointer[goMemoryIO]
 	attached         atomic.Bool
 	closed           atomic.Bool
@@ -79,33 +60,15 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		batchSize = memoryTunDefaultBatchSize
 	}
 	memoryTun := &MemoryTun{
-		headroom:         options.Headroom,
-		rearSpace:        options.RearSpace,
 		batchSize:        batchSize,
 		route:            options.Route,
 		routeDestination: options.RouteByDestination,
-		isLocalAddress:   options.IsLocalAddress,
-		ethernet:         options.Ethernet,
-		virtioHeader:     options.VirtioNetHeader,
-		inet6Prefix:      options.Inet6Prefix,
 		inbound:          newGoPacketRing(4 * batchSize),
 	}
-	if options.VirtioNetHeader {
-		memoryTun.linkHeaderLength += goVirtioHeaderLength
-	}
-	if options.Ethernet {
-		memoryTun.linkHeaderLength += header.EthernetMinimumSize
-		if len(options.GatewayMAC) == header.EthernetAddressSize {
-			memoryTun.gatewayMAC = [header.EthernetAddressSize]byte(options.GatewayMAC)
-		} else {
-			rand.Read(memoryTun.gatewayMAC[:])
-			memoryTun.gatewayMAC[0] = memoryTun.gatewayMAC[0]&^1 | 2
-		}
-		if len(options.PeerMAC) == header.EthernetAddressSize {
-			memoryTun.peerMACFixed = true
-			memoryTun.peerMAC.Store(goPackMAC(options.PeerMAC))
-		}
-	}
+	memoryTun.headroom = options.Headroom
+	memoryTun.rearSpace = options.RearSpace
+	memoryTun.isLocalAddress = options.IsLocalAddress
+	memoryTun.initLink(options.MTU, options.Ethernet, options.VirtioNetHeader, options.GatewayMAC, options.PeerMAC, options.Inet6Prefix)
 	outboundHandler := options.Outbound
 	if outboundHandler == nil {
 		outboundHandler = buf.ReleaseMulti
@@ -113,7 +76,6 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 	memoryTun.SetOffload(options.ChecksumOffload, options.TCPSegmentationOffload, options.UDPSegmentationOffload)
 	memoryTun.inboundWritable = sync.NewCond(&memoryTun.inboundAccess)
 	memoryTun.outbound = memoryTun.NewOutboundQueue(outboundHandler)
-	memoryTun.mtu.Store(int32(options.MTU))
 	return memoryTun
 }
 
@@ -129,30 +91,8 @@ func (t *MemoryTun) UpdateOptions(tunOptions Options) error {
 	return nil
 }
 
-func (t *MemoryTun) MTU() int {
-	return int(t.mtu.Load())
-}
-
 func (t *MemoryTun) PathMTU(destination netip.Addr) uint32 {
 	return uint32(t.outboundQueue(nil, destination).mtu())
-}
-
-func (t *MemoryTun) UpdateMTU(mtu int) {
-	t.mtu.Store(int32(mtu))
-}
-
-func (t *MemoryTun) SetOffload(checksum bool, tcpSegmentation bool, udpSegmentation bool) {
-	var offload uint32
-	if t.virtioHeader && checksum {
-		offload = memoryTunOffloadChecksum
-		if tcpSegmentation {
-			offload |= memoryTunOffloadTCPSegmentation
-		}
-		if udpSegmentation {
-			offload |= memoryTunOffloadUDPSegmentation
-		}
-	}
-	t.offload.Store(offload)
 }
 
 func (t *MemoryTun) Read(p []byte) (int, error) {
@@ -279,4 +219,24 @@ func (t *MemoryTun) takeWritable(spare []*OutboundQueue) []*OutboundQueue {
 	}
 	t.writableAccess.Unlock()
 	return queues
+}
+
+func (t *MemoryTun) outboundQueue(packet []byte, destination netip.Addr) *OutboundQueue {
+	var queue *OutboundQueue
+	if t.route != nil && packet != nil {
+		queue = t.route(packet)
+	} else if t.routeDestination != nil {
+		if !destination.IsValid() {
+			if header.IPVersion(packet) == header.IPv4Version {
+				destination = header.IPv4(packet).DestinationAddr()
+			} else {
+				destination = header.IPv6(packet).DestinationAddr()
+			}
+		}
+		queue = t.routeDestination(destination)
+	}
+	if queue == nil {
+		return t.outbound
+	}
+	return queue
 }
