@@ -560,7 +560,7 @@ func (c *GoConn) wakeTransmitter() {
 	if c.nextTransmitLength(c.effectiveMSS.Load()) == 0 {
 		return
 	}
-	if goEngineTransmits {
+	if c.engine.engineTransmits {
 		if c.engine.inlineTransmitBudget <= 0 {
 			c.engine.postMessage(&c.transmitMessage)
 		} else {
@@ -1167,7 +1167,7 @@ func (e *goEngine) releaseBlockedWriters(waiters *goBlockedWriters) {
 }
 
 func (e *goEngine) releaseBlockedWriter(conn *GoConn) {
-	if conn.splice != nil || goEngineTransmits {
+	if conn.splice != nil || e.engineTransmits {
 		e.retryBlockedOnEngine(conn)
 	} else {
 		conn.transmitSignal.notify()
