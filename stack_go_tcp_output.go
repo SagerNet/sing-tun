@@ -231,7 +231,7 @@ func (c *GoConn) publishBuffered(tail uint64) {
 }
 
 func (c *GoConn) transmitPublished() {
-	if goEngineTransmits {
+	if c.engine.engineTransmits {
 		c.engine.postMessage(&c.transmitMessage)
 		return
 	}

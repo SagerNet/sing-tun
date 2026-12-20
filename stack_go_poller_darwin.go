@@ -16,6 +16,7 @@ const goWakeIdentifier = 0
 type goPoller struct {
 	kqueueDescriptor int
 	deviceDescriptor int
+	writeNotifier    int
 	registrations    int
 	access           sync.RWMutex
 	closed           bool
@@ -44,8 +45,21 @@ func (p *goPoller) open(deviceDescriptor int) error {
 	}
 	p.kqueueDescriptor = kqueueDescriptor
 	p.deviceDescriptor = deviceDescriptor
+	p.writeNotifier = -1
 	p.wakeEvent[0] = unix.Kevent_t{Ident: goWakeIdentifier, Filter: unix.EVFILT_USER, Fflags: unix.NOTE_TRIGGER}
 	p.writableEvent[0] = unix.Kevent_t{Ident: uint64(deviceDescriptor), Filter: unix.EVFILT_WRITE, Flags: unix.EV_ADD | unix.EV_ENABLE | unix.EV_ONESHOT}
+	return nil
+}
+
+func (p *goPoller) registerWriteNotifier(fd int) error {
+	changes := p.changes[:1]
+	changes[0] = unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_ADD | unix.EV_ENABLE}
+	_, err := unix.Kevent(p.kqueueDescriptor, changes, nil, nil)
+	if err != nil {
+		return E.Cause(err, "go: register write notifier")
+	}
+	p.writeNotifier = fd
+	p.registrations++
 	return nil
 }
 
@@ -83,7 +97,7 @@ func (p *goPoller) wait(timeout time.Duration, events []goSocketEvent) (uint8, i
 		if event.Filter == unix.EVFILT_USER {
 			continue
 		}
-		if int(event.Ident) == p.deviceDescriptor {
+		if int(event.Ident) == p.deviceDescriptor || int(event.Ident) == p.writeNotifier {
 			if event.Filter == unix.EVFILT_WRITE {
 				deviceReady |= goInterestWrite
 				continue
@@ -94,7 +108,11 @@ func (p *goPoller) wait(timeout time.Duration, events []goSocketEvent) (uint8, i
 			if event.Flags&unix.EV_EOF != 0 {
 				return 0, 0, unix.ECONNRESET
 			}
-			deviceReady |= goInterestRead
+			if int(event.Ident) == p.writeNotifier {
+				deviceReady |= goInterestWrite
+			} else {
+				deviceReady |= goInterestRead
+			}
 			continue
 		}
 		if int(event.Ident) >= len(p.socketTokens) || socketCount == len(events) {

@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	goEpollDataDevice int32 = -1
-	goEpollDataWake   int32 = -2
+	goEpollDataDevice        int32 = -1
+	goEpollDataWake          int32 = -2
+	goEpollDataWriteNotifier int32 = -3
 )
 
 type goPoller struct {
@@ -23,7 +24,7 @@ type goPoller struct {
 	registrations    int
 	access           sync.RWMutex
 	closed           bool
-	events           [goSocketEventBatch + 2]unix.EpollEvent
+	events           [goSocketEventBatch + 3]unix.EpollEvent
 }
 
 func (p *goPoller) open(deviceDescriptor int) error {
@@ -49,6 +50,15 @@ func (p *goPoller) open(deviceDescriptor int) error {
 	p.epollDescriptor = epollDescriptor
 	p.eventDescriptor = eventDescriptor
 	p.deviceDescriptor = deviceDescriptor
+	return nil
+}
+
+func (p *goPoller) registerWriteNotifier(fd int) error {
+	err := unix.EpollCtl(p.epollDescriptor, unix.EPOLL_CTL_ADD, fd, &unix.EpollEvent{Events: unix.EPOLLIN, Fd: goEpollDataWriteNotifier})
+	if err != nil {
+		return E.Cause(err, "go: register write notifier")
+	}
+	p.registrations++
 	return nil
 }
 
@@ -106,11 +116,15 @@ func (p *goPoller) wait(timeout time.Duration, events []goSocketEvent) (uint8, i
 		case goEpollDataWake:
 			var value [8]byte
 			_, _ = unix.Read(p.eventDescriptor, value[:])
-		case goEpollDataDevice:
+		case goEpollDataDevice, goEpollDataWriteNotifier:
 			if event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0 {
 				return 0, 0, unix.ECONNRESET
 			}
-			deviceReady |= goInterestRead
+			if event.Fd == goEpollDataWriteNotifier {
+				deviceReady |= goInterestWrite
+			} else {
+				deviceReady |= goInterestRead
+			}
 		default:
 			if socketCount == len(events) {
 				continue

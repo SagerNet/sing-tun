@@ -4,7 +4,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 )
@@ -50,36 +49,6 @@ func (q *OutboundQueue) mtu() int {
 		return min(deviceMTU, int(pathMTU))
 	}
 	return deviceMTU
-}
-
-func (t *MemoryTun) segmentForMTU(packet []byte, mtu int, local bool) ([][]byte, bool) {
-	parsed, ok := parseForwardPacket(packet)
-	if !ok {
-		return nil, true
-	}
-	if parsed.ipVersion == 6 && !local && t.isLocalAddress != nil {
-		local = t.isLocalAddress(parsed.source.Addr())
-	}
-	split := parsed.splitForMTU(uint32(mtu), local)
-	switch split.kind {
-	case splitTCP:
-		return goSegmentPacket(packet, ForwardFrameMeta{
-			gsoType:        goGSOType(parsed.ipVersion),
-			gsoSize:        uint16(split.segmentSize),
-			checksumStart:  uint16(len(packet) - len(parsed.transport)),
-			checksumOffset: header.TCPChecksumOffset,
-		})
-	case splitIPv4:
-		ip := header.IPv4(packet)
-		if local && !parsed.fragment {
-			ip.SetID(uint16(t.fragmentID.Add(1)))
-		}
-		return fragmentIPv4Packet(ip, uint32(mtu), 0)
-	case splitIPv6:
-		return fragmentIPv6Packet(header.IPv6(packet), uint32(mtu), t.fragmentID.Add(1), 0)
-	default:
-		return nil, true
-	}
 }
 
 func (q *OutboundQueue) WriteBuffers(buffers []*buf.Buffer) {
