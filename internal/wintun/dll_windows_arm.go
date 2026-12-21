@@ -1,3 +1,5 @@
+//go:build windows && arm && !with_external_wintun
+
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2021 WireGuard LLC. All Rights Reserved.
