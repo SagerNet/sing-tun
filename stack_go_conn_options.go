@@ -58,6 +58,16 @@ func (c *GoConn) setKeepaliveIdle(idle time.Duration) {
 	}
 }
 
+func (c *GoConn) keepaliveIdleTime() time.Duration {
+	if c.keepaliveIdle != 0 {
+		return c.keepaliveIdle
+	}
+	if c.finReceived {
+		return goKeepaliveDefaultIdle
+	}
+	return tcpEstablishedTimeout
+}
+
 func (c *GoConn) SetNoDelay(noDelay bool) error {
 	c.access.Lock()
 	c.nagle = !noDelay

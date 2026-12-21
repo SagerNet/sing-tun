@@ -90,8 +90,8 @@ func goSpliceSocket(conn syscall.Conn) (goSocket, error) {
 func (s *goSocket) close() {
 }
 
-func (s *goSocket) shutdownWrite() {
-	windows.Shutdown(s.handle, windows.SHUT_WR)
+func (s *goSocket) shutdownWrite() error {
+	return windows.Shutdown(s.handle, windows.SHUT_WR)
 }
 
 func (s *goSocket) family() (uint8, error) {

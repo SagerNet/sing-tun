@@ -146,6 +146,14 @@ func (c *gLazyConn) SetWriteDeadline(t time.Time) error {
 	return c.tcpConn.SetWriteDeadline(t)
 }
 
+func (c *gLazyConn) NotifyClose(callback func()) {
+	if err := c.HandshakeContext(context.Background()); err != nil {
+		callback()
+		return
+	}
+	c.tcpConn.NotifyClose(callback)
+}
+
 func (c *gLazyConn) Close() error {
 	if c.closeBeforeHandshake() {
 		return nil

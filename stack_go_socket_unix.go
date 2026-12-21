@@ -56,8 +56,8 @@ func newUnpolledFile(fd int, name string) *os.File {
 	return file
 }
 
-func (s *goSocket) shutdownWrite() {
-	unix.Shutdown(s.fd, unix.SHUT_WR)
+func (s *goSocket) shutdownWrite() error {
+	return unix.Shutdown(s.fd, unix.SHUT_WR)
 }
 
 func (s *goSocket) family() (uint8, error) {

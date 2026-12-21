@@ -747,6 +747,7 @@ func (e *goEngine) acceptFin(conn *GoConn) {
 	switch conn.state {
 	case goTCPEstablished:
 		conn.state = goTCPCloseWait
+		e.handleKeepaliveUpdate(conn)
 	case goTCPFinWait1:
 		if conn.finAcked {
 			conn.state = goTCPFinWait2
@@ -1506,7 +1507,7 @@ func (e *goEngine) armKeepalive(conn *GoConn) {
 	conn.access.Lock()
 	userClosed := conn.userClosed
 	enabled := conn.keepaliveEnabled
-	idleThreshold := conn.keepaliveIdle
+	idleThreshold := conn.keepaliveIdleTime()
 	conn.access.Unlock()
 	switch {
 	case conn.state == goTCPFinWait2 && userClosed:
@@ -1523,7 +1524,7 @@ func (e *goEngine) expireKeepalive(conn *GoConn, now int64) {
 	conn.access.Lock()
 	userClosed := conn.userClosed
 	enabled := conn.keepaliveEnabled
-	idleThreshold := conn.keepaliveIdle
+	idleThreshold := conn.keepaliveIdleTime()
 	interval := conn.keepaliveInterval
 	count := conn.keepaliveCount
 	conn.access.Unlock()
