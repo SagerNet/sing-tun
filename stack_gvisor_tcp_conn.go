@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/gvisor/pkg/sync"
@@ -29,6 +30,7 @@ type gTCPConn struct {
 	localAddr  net.Addr
 	remoteAddr net.Addr
 
+	closed         atomic.Bool
 	readMu         sync.Mutex
 	readWaitOption N.ReadWaitOptions
 }
@@ -194,8 +196,33 @@ func (c *gTCPConn) Write(b []byte) (int, error) {
 	return nBytes, nil
 }
 
+func (c *gTCPConn) NotifyClose(callback func()) {
+	idle := tcpip.KeepaliveIdleOption(goKeepaliveDefaultIdle)
+	c.ep.SetSockOpt(&idle)
+
+	const events = waiter.EventHUp | waiter.EventErr
+	var notified atomic.Bool
+	var entry waiter.Entry
+	entry = waiter.NewFunctionEntry(events, func(waiter.EventMask) {
+		if notified.Swap(true) {
+			return
+		}
+		go func() {
+			c.wq.EventUnregister(&entry)
+			callback()
+		}()
+	})
+	c.wq.EventRegister(&entry)
+	if c.closed.Load() || c.ep.Readiness(events)&events != 0 {
+		entry.NotifyEvent(events)
+	}
+}
+
 func (c *gTCPConn) Close() error {
-	c.ep.Close()
+	if !c.closed.Swap(true) {
+		c.ep.Close()
+		c.wq.Notify(waiter.EventHUp)
+	}
 	return nil
 }
 

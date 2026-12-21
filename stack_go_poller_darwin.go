@@ -20,8 +20,8 @@ type goPoller struct {
 	registrations    int
 	access           sync.RWMutex
 	closed           bool
-	events           [goSocketEventBatch + 3]unix.Kevent_t
-	changes          [2]unix.Kevent_t
+	events           [goSocketEventBatch]unix.Kevent_t
+	changes          [3]unix.Kevent_t
 	wakeEvent        [1]unix.Kevent_t
 	writableEvent    [1]unix.Kevent_t
 	socketTokens     []uint32
@@ -122,6 +122,7 @@ func (p *goPoller) wait(timeout time.Duration, events []goSocketEvent) (uint8, i
 			token:    p.socketTokens[event.Ident],
 			readable: event.Filter == unix.EVFILT_READ,
 			writable: event.Filter == unix.EVFILT_WRITE,
+			hangup:   event.Flags&unix.EV_EOF != 0 && event.Fflags != 0,
 		}
 		socketCount++
 	}
@@ -150,8 +151,18 @@ func (p *goPoller) updateSocket(socket *goSocket, interest uint8) error {
 		return nil
 	}
 	changes := p.changes[:0]
-	if current&goInterestRead != interest&goInterestRead {
-		changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_READ, Flags: goKqueueFlags(interest&goInterestRead != 0)})
+	if (current^interest)&(goInterestRead|goInterestHangup) != 0 {
+		// XNU does not update EV_CLEAR when modifying an existing filter.
+		if current&(goInterestRead|goInterestHangup) != 0 {
+			changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_READ, Flags: unix.EV_DELETE})
+		}
+		if interest&(goInterestRead|goInterestHangup) != 0 {
+			flags := uint16(unix.EV_ADD | unix.EV_ENABLE)
+			if interest&goInterestHangup != 0 {
+				flags |= unix.EV_CLEAR
+			}
+			changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_READ, Flags: flags})
+		}
 	}
 	if current&goInterestWrite != interest&goInterestWrite {
 		changes = append(changes, unix.Kevent_t{Ident: uint64(socket.fd), Filter: unix.EVFILT_WRITE, Flags: goKqueueFlags(interest&goInterestWrite != 0)})
