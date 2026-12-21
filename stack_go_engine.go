@@ -44,6 +44,7 @@ const (
 	goMessageConnPacing
 	goMessageConnThrottle
 	goMessageConnSplice
+	goMessageConnSpliceReset
 	goMessageConnKeepalive
 	goMessageConnTransmitted
 	goMessagePacketSplice
@@ -508,6 +509,10 @@ func (e *goEngine) handleMessage(message *goMessage) {
 		}
 	case goMessageConnSplice:
 		e.handleSpliceEngage(message.conn)
+	case goMessageConnSpliceReset:
+		if splice := message.conn.splice; splice != nil && splice.downloadClosed && !splice.uploadClosed {
+			e.abortConn(message.conn, errGoReset)
+		}
 	case goMessageConnKeepalive:
 		e.handleKeepaliveUpdate(message.conn)
 	case goMessageConnTransmitted:

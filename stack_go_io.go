@@ -27,11 +27,13 @@ type goSocketEvent struct {
 	token    uint32
 	readable bool
 	writable bool
+	hangup   bool
 }
 
 const (
 	goInterestRead uint8 = 1 << iota
 	goInterestWrite
+	goInterestHangup
 )
 
 var errGoQueueUnavailable = E.New("go: tun queue unavailable")

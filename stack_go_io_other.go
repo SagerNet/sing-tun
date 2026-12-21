@@ -48,7 +48,8 @@ func (s *goSocket) receiveFrom(buffer []byte) (int, netip.AddrPort, syscall.Errn
 	return 0, netip.AddrPort{}, syscall.ENOSYS
 }
 
-func (s *goSocket) shutdownWrite() {
+func (s *goSocket) shutdownWrite() error {
+	return syscall.ENOSYS
 }
 
 func (s *goSocket) family() (uint8, error) {
