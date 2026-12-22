@@ -136,8 +136,8 @@ func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
 		})
 		if r.redirectServer != nil {
 			r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_TCP, r.redirectPort())
-			if r.redirectServer.packetConn != nil {
-				r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_UDP, r.redirectServer.PacketPort())
+			if r.redirectPacketPort != 0 {
+				r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_UDP, r.redirectPacketPort)
 			}
 		}
 		if !r.preroutingReject {

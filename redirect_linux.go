@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"math"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -40,6 +41,7 @@ type autoRedirect struct {
 	customRedirectPortFunc       func() int
 	customRedirectPort           int
 	customRedirectListenerFD     func() (int, error)
+	customRedirectPacketFD       func() (int, error)
 	customRedirectTransparent    bool
 	routeAddressSet              func() ([]netip.Prefix, []netip.Prefix, error)
 	bypassRouteTableIndex        int
@@ -48,6 +50,8 @@ type autoRedirect struct {
 	bypassRouteDportUnsupported  bool
 	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
+	redirectPacketRelay          *redirectPacketRelay
+	redirectPacketPort           uint16
 	enableIPv4                   bool
 	enableIPv6                   bool
 	iptablesPath                 string
@@ -94,6 +98,7 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		androidVPNService:        options.AndroidVPNService,
 		customRedirectPortFunc:   options.CustomRedirectPort,
 		customRedirectListenerFD: options.CustomRedirectListenerFD,
+		customRedirectPacketFD:   options.CustomRedirectPacketFD,
 		routeAddressSet:          options.RouteAddressSet,
 	}
 	if options.TunOptions.NetNs != "" {
@@ -412,6 +417,32 @@ func (r *autoRedirect) prepareCustomTransparentListener() error {
 	return nil
 }
 
+func (r *autoRedirect) startCustomRedirectPacketRelay() error {
+	fd, err := r.customRedirectPacketFD()
+	if err != nil {
+		return err
+	}
+	socket, err := newRedirectPacketSocket(fd)
+	if err != nil {
+		return err
+	}
+	listener, err := listenRedirectPacket(r.ctx, net.ListenConfig{
+		Control: redirectTransparentControl(r.tunOptions.AutoRedirectOutputMark | androidSecureVPNMask),
+	}, true)
+	if err != nil {
+		_ = socket.Close()
+		return err
+	}
+	r.redirectPacketRelay = &redirectPacketRelay{
+		logger:   r.logger,
+		listener: listener,
+		socket:   socket,
+	}
+	r.redirectPacketPort = listener.Port()
+	r.redirectPacketRelay.Start()
+	return nil
+}
+
 func (r *autoRedirect) startRedirectServer() error {
 	if r.customRedirectPortFunc != nil {
 		r.customRedirectPort = r.customRedirectPortFunc()
@@ -423,6 +454,19 @@ func (r *autoRedirect) startRedirectServer() error {
 				r.logger.Warn("IPv6 TCP falls back to the tun stack: prepare transparent listener: ", err)
 			} else {
 				r.customRedirectTransparent = true
+				var dnsServers []netip.Addr
+				if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+					dnsServers, err = r.tunOptions.Inet6DNSAddress()
+					if err != nil {
+						return err
+					}
+				}
+				if len(dnsServers) > 0 {
+					err = r.startCustomRedirectPacketRelay()
+					if err != nil {
+						r.logger.Warn("IPv6 UDP DNS queries to local addresses are not hijacked: start redirect packet relay: ", err)
+					}
+				}
 			}
 		}
 		return nil
@@ -439,14 +483,12 @@ func (r *autoRedirect) startRedirectServer() error {
 		server.transparent = true
 		server.listenMark = r.tunOptions.AutoRedirectOutputMark
 	}
-	if r.useNFTables && r.enableIPv6 && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-		server.packetHandler = r.handler
-	}
 	err := runInNetworkNamespace(r.tunOptions.NetNs, server.Start)
 	if err != nil {
 		return E.Cause(err, "start redirect server")
 	}
 	r.redirectServer = server
+	r.redirectPacketPort = server.PacketPort()
 	return nil
 }
 
@@ -536,6 +578,10 @@ func (r *autoRedirect) Close() error {
 	if r.redirectServer != nil {
 		err = r.redirectServer.Close()
 		r.redirectServer = nil
+	}
+	if r.redirectPacketRelay != nil {
+		err = E.Errors(err, r.redirectPacketRelay.Close())
+		r.redirectPacketRelay = nil
 	}
 	if r.useNFTables {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
