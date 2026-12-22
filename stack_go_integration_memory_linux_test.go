@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -183,30 +182,35 @@ func (g *ethernetGuest) attach(t *testing.T) *kernelStackFixture {
 			}
 		}
 	}()
+	traceLog := newKernelTraceLog()
 	fixture := &kernelStackFixture{
 		kernelDevice: &kernelDevice{
 			tun:     memoryTun,
-			options: Options{MTU: 1500, Inet4Address: []netip.Prefix{ethernetGateway4}, Inet6Address: []netip.Prefix{ethernetGateway6}},
+			options: Options{MTU: 1500, Inet4Address: []netip.Prefix{ethernetGateway4}, Inet6Address: []netip.Prefix{ethernetGateway6}, Logger: traceLog},
+			log:     traceLog,
 		},
 		tcp: make(map[uint16]chan kernelAccept),
 		udp: make(map[uint16]chan N.PacketConn),
 	}
+	fixture.diagnostics = newKernelDiagnostics(fixture)
 	stack, err := NewGo(StackOptions{
 		Context:    context.Background(),
 		Tun:        fixture.tun,
 		TunOptions: fixture.options,
 		Handler:    fixture,
-		Logger:     logger.NOP(),
+		Logger:     fixture.log,
 		UDPTimeout: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	fixture.diagnostics.attachStack(stack)
 	err = stack.Start()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stack.Close() })
+	t.Cleanup(func() { fixture.diagnostics.captureOnFailure(t) })
 	fixture.stack = stack
 	return fixture
 }
@@ -272,6 +276,7 @@ func TestGoMemoryEthernet(t *testing.T) {
 					case <-time.After(3 * time.Second):
 						test.Fatal("connection from the guest was not accepted")
 					}
+					fixture.diagnostics.registerConn(test, client, server)
 					result := make(chan error, 1)
 					go func() { result <- kernelTransfer(client, server, kernelPayload(1<<20, 17), false) }()
 					err := kernelTransfer(server, client, kernelPayload(1<<20, 19), false)
@@ -299,6 +304,8 @@ func TestGoMemoryEthernet(t *testing.T) {
 					select {
 					case conn = <-accepted:
 						test.Cleanup(func() { conn.Close() })
+						fixture.diagnostics.registerConn(test, client, conn)
+						test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 					case <-time.After(3 * time.Second):
 						test.Fatal("datagram from the guest was not accepted")
 					}
@@ -310,7 +317,10 @@ func TestGoMemoryEthernet(t *testing.T) {
 					if err != nil {
 						test.Fatal(err)
 					}
-					if !bytes.Equal(received, payload) || destination.AddrPort() != netip.AddrPortFrom(remote, port) {
+					if err = kernelCheckPayload(conn, received, payload); err != nil {
+						test.Fatalf("stack received %d bytes for %s: %v", len(received), destination, err)
+					}
+					if destination.AddrPort() != netip.AddrPortFrom(remote, port) {
 						test.Fatalf("stack received %d bytes for %s", len(received), destination)
 					}
 					options := N.NewReadWaitOptions(nil, conn)
@@ -326,8 +336,8 @@ func TestGoMemoryEthernet(t *testing.T) {
 					if err != nil {
 						test.Fatal(err)
 					}
-					if !bytes.Equal(received[:n], payload) {
-						test.Fatalf("guest received %d bytes", n)
+					if err = kernelCheckPayload(client, received[:n], payload); err != nil {
+						test.Fatalf("guest received %d bytes: %v", n, err)
 					}
 				})
 			})
@@ -353,13 +363,13 @@ func TestGoMemoryEthernet(t *testing.T) {
 			fixture := guest.attach(test)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			conn, err := fixture.stack.DialTCP(ctx, source, listener.Addr().(*net.TCPAddr).AddrPort())
+			conn, err := fixture.dialTCP(test, ctx, source, listener.Addr().(*net.TCPAddr).AddrPort())
 			if err != nil {
 				test.Fatal(err)
 			}
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(10 * time.Second))
-			server := kernelAcceptTCP(test, listener)
+			server := kernelAcceptTCP(test, fixture, listener)
 			result := make(chan error, 1)
 			go func() { result <- kernelTransfer(conn, server, kernelPayload(1<<20, 29), false) }()
 			err = kernelTransfer(server, conn, kernelPayload(1<<20, 31), false)

@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -180,8 +179,8 @@ func TestGoKernelLinkInterruption(t *testing.T) {
 						go func() {
 							data := make([]byte, len(payload))
 							_, err := io.ReadFull(receiver, data)
-							if err == nil && !bytes.Equal(data, payload) {
-								err = E.New("link recovery payload mismatch")
+							if err == nil {
+								err = kernelCheckPayload(receiver, data, payload)
 							}
 							if err == nil && phase == 2 {
 								_, err = receiver.Read(data[:1])

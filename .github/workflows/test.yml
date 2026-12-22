@@ -31,6 +31,7 @@ jobs:
             go: stable
     env:
       GOTOOLCHAIN: local
+      TEST_ARGS: -diagnostics diagnostics
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -52,6 +53,31 @@ jobs:
         env:
           TEST_FLAGS: ${{ runner.os != 'Windows' && '-exec sudo' || '' }}
         run: make test
+      - name: Collect kernel log
+        if: failure() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          sudo mkdir -p diagnostics
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sudo /usr/bin/log show --last 10m --predicate 'process == "kernel"' 2>&1 | sudo tee diagnostics/kernel.log > /dev/null
+          else
+            sudo dmesg 2>&1 | sudo tee diagnostics/kernel.log > /dev/null
+          fi
+      - name: Collect Windows system event log
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path diagnostics | Out-Null
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
+            Format-List TimeCreated,Id,ProviderName,LevelDisplayName,Message |
+            Out-String -Width 4096 | Set-Content -Path diagnostics\kernel.log
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-${{ matrix.os }}-go${{ matrix.go }}
+          path: diagnostics
+          if-no-files-found: ignore
       - name: Test unprivileged ping
         if: runner.os != 'Linux'
         run: go test -v ./ping

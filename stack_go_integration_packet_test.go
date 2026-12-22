@@ -99,7 +99,10 @@ func TestGoKernelPacketTimeout(t *testing.T) {
 				options := N.NewReadWaitOptions(nil, replacement)
 				packet := options.NewBufferSize(1500)
 				_, err = replacement.ReadPacket(packet)
-				if err != nil || !bytes.Equal(packet.Bytes(), payload) {
+				if err == nil {
+					err = kernelCheckPayload(conn, packet.Bytes(), payload)
+				}
+				if err != nil {
 					packet.Release()
 					test.Fatalf("UDP session renewal lost its first packet: %v", err)
 				}
@@ -110,7 +113,10 @@ func TestGoKernelPacketTimeout(t *testing.T) {
 				}
 				response := make([]byte, 1500)
 				n, readErr := client.Read(response)
-				if readErr != nil || !bytes.Equal(response[:n], payload) {
+				if readErr == nil {
+					readErr = kernelCheckPayload(client, response[:n], payload)
+				}
+				if readErr != nil {
 					test.Fatalf("renewed UDP session response: %v", readErr)
 				}
 			case <-time.After(time.Second):
@@ -149,8 +155,12 @@ func TestGoKernelPacketBuffer(t *testing.T) {
 						if actualDestination != destination {
 							packetTest.Fatalf("destination: %v, want %v", actualDestination, destination)
 						}
-						if buffer.Start() != 16 || !bytes.Equal(buffer.Bytes(), append(prefix, payload[:min(size, capacity)]...)) {
-							packetTest.Fatalf("packet buffer: %x", buffer.Bytes())
+						expected := append(prefix, payload[:min(size, capacity)]...)
+						if buffer.Start() != 16 {
+							packetTest.Fatalf("packet buffer start: %d: %x", buffer.Start(), buffer.Bytes())
+						}
+						if err = kernelCheckPayload(conn, buffer.Bytes(), expected); err != nil {
+							packetTest.Fatalf("packet buffer: %x: %v", buffer.Bytes(), err)
 						}
 						marker := kernelPayload(7, 83)
 						_, err = client.Write(marker)
@@ -159,7 +169,10 @@ func TestGoKernelPacketBuffer(t *testing.T) {
 						}
 						buffer.Reset()
 						_, err = conn.ReadPacket(buffer)
-						if err != nil || !bytes.Equal(buffer.Bytes(), marker) {
+						if err == nil {
+							err = kernelCheckPayload(conn, buffer.Bytes(), marker)
+						}
+						if err != nil {
 							packetTest.Fatalf("next datagram: %x: %v", buffer.Bytes(), err)
 						}
 					})
@@ -182,6 +195,7 @@ func (f *kernelStackFixture) packetPair(t *testing.T, ipv6 bool) (*net.UDPConn, 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close() })
+	f.diagnostics.registerConn(t, client)
 	err = client.SetReadBuffer(1 << 20)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +212,8 @@ func (f *kernelStackFixture) packetPair(t *testing.T, ipv6 bool) (*net.UDPConn, 
 	select {
 	case conn := <-accepted:
 		t.Cleanup(func() { conn.Close() })
+		f.diagnostics.registerConn(t, client, conn)
+		t.Cleanup(func() { f.diagnostics.captureOnFailure(t) })
 		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		buffer := buf.NewPacket()
 		_, err = conn.ReadPacket(buffer)
@@ -418,8 +434,8 @@ func TestGoKernelPacket(t *testing.T) {
 											packetTest.Fatal("spliced SOCKS upload timed out")
 										}
 									}
-									if !bytes.Equal(received, payload) {
-										packetTest.Fatalf("upload bytes=%d want=%d", len(received), size)
+									if checkErr := kernelCheckPayload(client, received, payload); checkErr != nil {
+										packetTest.Fatalf("upload bytes=%d want=%d: %v", len(received), size, checkErr)
 									}
 									if err != nil {
 										packetTest.Fatal("download write:", err)
@@ -429,8 +445,8 @@ func TestGoKernelPacket(t *testing.T) {
 									if readErr != nil {
 										packetTest.Fatal("kernel download:", readErr)
 									}
-									if !bytes.Equal(response[:n], payload) {
-										packetTest.Fatalf("download bytes=%d want=%d", n, size)
+									if checkErr := kernelCheckPayload(client, response[:n], payload); checkErr != nil {
+										packetTest.Fatalf("download bytes=%d want=%d: %v", n, size, checkErr)
 									}
 								})
 							}
