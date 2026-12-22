@@ -45,6 +45,7 @@ type AutoRedirectOptions struct {
 	DisableNFTables          bool
 	CustomRedirectPort       func() int
 	CustomRedirectListenerFD func() (int, error)
+	CustomRedirectPacketFD   func() (int, error)
 	RouteAddressSet          func() (include []netip.Prefix, exclude []netip.Prefix, err error)
 	AndroidVPNService        bool
 }

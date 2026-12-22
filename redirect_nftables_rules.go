@@ -1111,8 +1111,8 @@ func (r *autoRedirect) nftablesCreateDNSHijackRulesForFamily(
 				Data:     []byte{0xfe, 0x80},
 			},
 		}
-		if chain.Type == nftables.ChainTypeNAT && r.redirectServer != nil && r.redirectServer.packetConn != nil {
-			redirectPorts := []uint16{r.redirectServer.Port(), r.redirectServer.PacketPort()}
+		if chain.Type == nftables.ChainTypeNAT && r.redirectPacketPort != 0 {
+			redirectPorts := []uint16{r.redirectPort(), r.redirectPacketPort}
 			for i, protocol := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 				nft.AddRule(&nftables.Rule{
 					Table: table,

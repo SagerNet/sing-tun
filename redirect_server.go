@@ -7,25 +7,23 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
-	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
 type RedirectServer struct {
 	ctx                 context.Context
-	handler             N.TCPConnectionHandlerEx
-	packetHandler       AutoRedirectHandler
+	handler             AutoRedirectHandler
 	tunOptions          *Options
 	interfaceFinder     control.InterfaceFinder
 	useNFTables         bool
@@ -39,7 +37,9 @@ type RedirectServer struct {
 	externalTransparent bool
 	listenMark          uint32
 	listener            *net.TCPListener
-	packetConn          *ipv6.PacketConn
+	packetConn          redirectPacketConn
+	packetPort          uint16
+	externalPacketFile  *os.File
 	access              sync.Mutex
 	connections         map[*net.TCPConn]struct{}
 }
@@ -55,9 +55,18 @@ func (s *RedirectServer) ListenerFileDescriptor() (int, error) {
 	})
 }
 
+func (s *RedirectServer) PacketFileDescriptor() (int, error) {
+	if s.externalPacketFile == nil {
+		return 0, os.ErrInvalid
+	}
+	return control.Conn0(s.externalPacketFile, func(fd uintptr) (int, error) {
+		return unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
+	})
+}
+
 func NewRedirectServer(
 	ctx context.Context,
-	handler N.TCPConnectionHandlerEx,
+	handler AutoRedirectHandler,
 	logger logger.Logger,
 	listenAddress netip.Addr,
 	tunOptions *Options,
@@ -98,38 +107,27 @@ func (s *RedirectServer) Start() error {
 	// listenConfig.KeepAlive = C.TCPKeepAliveInitial
 	listenConfig.KeepAlive = 10 * time.Minute
 	if s.transparent && !s.externalTransparent {
-		listenConfig.Control = control.Append(func(network string, address string, conn syscall.RawConn) error {
-			return control.Raw(conn, func(fd uintptr) error {
-				err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, unix.IPV6_TRANSPARENT, 1)
-				if err != nil {
-					return E.Cause(err, "set IPV6_TRANSPARENT")
-				}
-				return nil
-			})
-		}, control.RoutingMark(s.listenMark))
+		listenConfig.Control = redirectTransparentControl(s.listenMark)
 	}
 	listener, err := listenConfig.Listen(s.ctx, M.NetworkFromNetAddr("tcp", s.listenAddress), M.SocksaddrFrom(s.listenAddress, 0).String())
 	if err != nil {
 		return err
 	}
 	s.listener = listener.(*net.TCPListener)
-	if s.packetHandler != nil && s.dnsServer6.IsValid() {
-		var conn net.PacketConn
-		conn, err = listenConfig.ListenPacket(s.ctx, "udp6", "[::]:0")
+	if s.dnsServer6.IsValid() {
+		err = s.listenPacket(listenConfig)
 		if err != nil {
-			s.listener.Close()
-			return err
+			if !s.transparent {
+				s.listener.Close()
+				return E.Cause(err, "listen packet")
+			}
+			s.logger.Warn("IPv6 UDP DNS queries to local addresses are not hijacked: ", err)
 		}
-		packetConn := ipv6.NewPacketConn(conn)
-		err = packetConn.SetControlMessage(ipv6.FlagDst|ipv6.FlagInterface, true)
-		if err != nil {
-			conn.Close()
-			s.listener.Close()
-			return err
-		}
+	}
+	if s.packetConn != nil {
 		if !s.hijackDNS {
 			s.udpNat = NewUDPNat(UDPNatOptions{
-				Handler: s.packetHandler,
+				Handler: &redirectPacketHandler{s.handler, M.SocksaddrFrom(s.dnsServer6, 53)},
 				Prepare: func(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 					return true, s.ctx, userData.(N.PacketWriter), nil
 				},
@@ -140,16 +138,57 @@ func (s *RedirectServer) Start() error {
 			})
 			err = s.udpNat.Start()
 			if err != nil {
-				conn.Close()
+				s.closePacket()
 				s.listener.Close()
 				return err
 			}
 		}
-		s.packetConn = packetConn
 		go s.loopPacketIn()
 	}
 	go s.loopIn()
 	return nil
+}
+
+func redirectTransparentControl(mark uint32) control.Func {
+	return control.Append(func(network string, address string, conn syscall.RawConn) error {
+		return control.Raw(conn, func(fd uintptr) error {
+			err := syscall.SetsockoptInt(int(fd), syscall.SOL_IPV6, unix.IPV6_TRANSPARENT, 1)
+			if err != nil {
+				return E.Cause(err, "set IPV6_TRANSPARENT")
+			}
+			return nil
+		})
+	}, control.RoutingMark(mark))
+}
+
+func (s *RedirectServer) listenPacket(listenConfig net.ListenConfig) error {
+	if s.externalTransparent {
+		socket, peer, err := newRedirectPacketSocketPair()
+		if err != nil {
+			return err
+		}
+		s.packetConn = socket
+		s.externalPacketFile = peer
+		return nil
+	}
+	listener, err := listenRedirectPacket(s.ctx, listenConfig, s.transparent)
+	if err != nil {
+		return err
+	}
+	s.packetConn = listener
+	s.packetPort = listener.Port()
+	return nil
+}
+
+func (s *RedirectServer) closePacket() error {
+	if s.packetConn == nil {
+		return nil
+	}
+	err := s.packetConn.Close()
+	if s.externalPacketFile != nil {
+		err = E.Errors(err, s.externalPacketFile.Close())
+	}
+	return err
 }
 
 func (s *RedirectServer) Port() uint16 {
@@ -157,7 +196,7 @@ func (s *RedirectServer) Port() uint16 {
 }
 
 func (s *RedirectServer) PacketPort() uint16 {
-	return M.AddrPortFromNet(s.packetConn.LocalAddr()).Port()
+	return s.packetPort
 }
 
 func (s *RedirectServer) Close() error {
@@ -165,10 +204,7 @@ func (s *RedirectServer) Close() error {
 	connections := s.connections
 	s.connections = nil
 	s.access.Unlock()
-	err := s.listener.Close()
-	if s.packetConn != nil {
-		err = E.Errors(err, s.packetConn.Close())
-	}
+	err := E.Errors(s.listener.Close(), s.closePacket())
 	if s.udpNat != nil {
 		err = E.Errors(err, s.udpNat.Close())
 	}
@@ -256,46 +292,24 @@ func (s *RedirectServer) loopIn() {
 }
 
 func (s *RedirectServer) loopPacketIn() {
-	buffer := make([]byte, 65535)
+	buffer := make([]byte, redirectPacketBufferSize)
 	for {
-		n, controlMessage, source, err := s.packetConn.ReadFrom(buffer)
+		payload, flow, err := s.packetConn.ReadPacket(buffer)
 		if err != nil {
 			if !E.IsClosed(err) {
 				s.logger.Error(E.Cause(err, "read redirected packet"))
 			}
 			return
 		}
-		if controlMessage == nil {
+		source := M.SocksaddrFromNetIP(flow.source).Unwrap()
+		writer := &redirectPacketWriter{s.packetConn, flow}
+		if s.hijackDNS {
+			s.handler.NewDNSPacket(payload, source, M.SocksaddrFrom(s.dnsServer6, 53), writer)
 			continue
 		}
-		sourceAddr := M.SocksaddrFromNet(source).Unwrap()
-		destinationAddr := M.SocksaddrFrom(s.dnsServer6, 53)
-		writer := &redirectPacketWriter{
-			packetConn: s.packetConn,
-			source:     source,
-			controlMessage: ipv6.ControlMessage{
-				Src:     controlMessage.Dst,
-				IfIndex: controlMessage.IfIndex,
-			},
-		}
-		if s.hijackDNS {
-			s.packetHandler.NewDNSPacket(buffer[:n], sourceAddr, destinationAddr, writer)
-		} else {
-			s.udpNat.NewPacket([][]byte{buffer[:n]}, sourceAddr, destinationAddr, writer)
-		}
+		destination := M.SocksaddrFrom(flow.destination, 53)
+		sessionKey := s.udpNat.sessionKey(source, destination)
+		sessionKey.interfaceIndex = uint32(flow.interfaceIndex)
+		s.udpNat.newPacket(sessionKey, [][]byte{payload}, source, destination, writer)
 	}
 }
-
-type redirectPacketWriter struct {
-	packetConn     *ipv6.PacketConn
-	source         net.Addr
-	controlMessage ipv6.ControlMessage
-}
-
-func (w *redirectPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	defer buffer.Release()
-	_, err := w.packetConn.WriteTo(buffer.Bytes(), &w.controlMessage, w.source)
-	return err
-}
-
-var _ N.PacketWriter = (*redirectPacketWriter)(nil)
