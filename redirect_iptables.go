@@ -700,6 +700,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		}
 		preroutingTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-tproxy")
 		preroutingTProxy.add(slices.Concat([]string{"-m", "mark", "--mark", tproxyPacketMark}, tproxyAction)...)
+		preroutingTProxy.add("-i", "lo", "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		preroutingTProxy.add(slices.Concat([]string{
