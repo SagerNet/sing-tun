@@ -97,7 +97,7 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		routeAddressSet:          options.RouteAddressSet,
 	}
 	if options.TunOptions.NetNs != "" {
-		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
+		r.interfaceFinder = newNetworkNamespaceInterfaceFinder(options.TunOptions.NetNs)
 	}
 	for _, mark := range []struct {
 		field               *uint32

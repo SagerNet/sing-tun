@@ -18,13 +18,10 @@ func listenNetworkNamespace(ctx context.Context, nameOrPath string, config net.L
 	})
 }
 
-type networkNamespaceInterfaceFinder struct {
-	control.InterfaceFinder
-	options *Options
-}
-
-func (f *networkNamespaceInterfaceFinder) Update() error {
-	return runInNetworkNamespace(f.options.NetNs, f.InterfaceFinder.Update)
+func newNetworkNamespaceInterfaceFinder(path string) control.InterfaceFinder {
+	return control.NewInterfaceFinder(func() ([]control.Interface, error) {
+		return execInNetworkNamespace(path, control.Interfaces)
+	})
 }
 
 func execInNetworkNamespace[T any](nameOrPath string, block func() (T, error)) (T, error) {

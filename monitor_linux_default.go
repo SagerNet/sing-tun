@@ -11,6 +11,10 @@ import (
 )
 
 func (m *defaultInterfaceMonitor) checkUpdate() error {
+	return runInNetworkNamespace(m.netNs, m.checkDefaultRoute)
+}
+
+func (m *defaultInterfaceMonitor) checkDefaultRoute() error {
 	var linkIndex int
 	err := netlink.RouteListFilteredIter(netlink.FAMILY_ALL, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
 		if route.Dst != nil || route.Type != unix.RTN_UNICAST {

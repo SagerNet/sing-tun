@@ -36,6 +36,8 @@ func (m *networkUpdateMonitor) emit() {
 }
 
 type defaultInterfaceMonitor struct {
+	netNs                 string
+	closed                bool
 	interfaceFinder       control.InterfaceFinder
 	overrideAndroidVPN    bool
 	underNetworkExtension bool
@@ -54,6 +56,7 @@ type defaultInterfaceMonitor struct {
 
 func NewDefaultInterfaceMonitor(networkMonitor NetworkUpdateMonitor, logger logger.Logger, options DefaultInterfaceMonitorOptions) (DefaultInterfaceMonitor, error) {
 	return &defaultInterfaceMonitor{
+		netNs:                 options.NetNs,
 		interfaceFinder:       options.InterfaceFinder,
 		overrideAndroidVPN:    options.OverrideAndroidVPN,
 		underNetworkExtension: options.UnderNetworkExtension,
@@ -71,6 +74,9 @@ func (m *defaultInterfaceMonitor) Start() error {
 func (m *defaultInterfaceMonitor) delayCheckUpdate() {
 	m.access.Lock()
 	defer m.access.Unlock()
+	if m.closed {
+		return
+	}
 	if m.checkUpdateTimer == nil {
 		m.checkUpdateTimer = time.AfterFunc(time.Second, m.postCheckUpdate)
 	} else {
@@ -81,6 +87,12 @@ func (m *defaultInterfaceMonitor) delayCheckUpdate() {
 func (m *defaultInterfaceMonitor) postCheckUpdate() {
 	m.checkAccess.Lock()
 	defer m.checkAccess.Unlock()
+	m.access.Lock()
+	closed := m.closed
+	m.access.Unlock()
+	if closed {
+		return
+	}
 	err := m.interfaceFinder.Update()
 	if err != nil {
 		m.logger.Error("update interface: ", err)
@@ -103,6 +115,12 @@ func (m *defaultInterfaceMonitor) postCheckUpdate() {
 }
 
 func (m *defaultInterfaceMonitor) Close() error {
+	m.access.Lock()
+	m.closed = true
+	if m.checkUpdateTimer != nil {
+		m.checkUpdateTimer.Stop()
+	}
+	m.access.Unlock()
 	if m.element != nil {
 		m.networkMonitor.UnregisterCallback(m.element)
 	}
