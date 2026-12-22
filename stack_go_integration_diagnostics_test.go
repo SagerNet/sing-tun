@@ -528,7 +528,7 @@ func (d *kernelDiagnostics) attachStack(stack *Go) {
 				goPlatformIO: platform,
 				diagnostics:  d,
 			}
-			if _, memory := platform.(*goMemoryIO); !memory {
+			if _, memory := platform.(*goMemoryIO); !memory && runtime.GOOS != "darwin" {
 				recording.datagramStack = current
 			}
 			platforms[index] = recording

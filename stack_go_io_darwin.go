@@ -344,7 +344,21 @@ func (o *goDarwinIO) writeUnbatchedLocked(frame [][]byte) error {
 	return o.writePacketLocked(frame)
 }
 
+// XNU frag6_input allocates every fragment with Z_NOWAIT and silently drops it on failure, so
+// datagrams to this host are written whole. netif input drops packets larger than its buffers and
+// a forwarding host rejects packets over the MTU, so both still fragment.
 func (o *goDarwinIO) writeDatagram(packet []byte, meta ForwardFrameMeta) error {
+	if len(packet) > o.stack.mtu && !o.netif {
+		var destination netip.Addr
+		if header.IPVersion(packet) == header.IPv4Version {
+			destination = header.IPv4(packet).DestinationAddr()
+		} else {
+			destination = header.IPv6(packet).DestinationAddr()
+		}
+		if destination == o.stack.inet4Address || destination == o.stack.inet6Address {
+			return o.writePacket(packet, meta)
+		}
+	}
 	return o.stack.writeDeviceDatagram(o, packet, meta)
 }
 

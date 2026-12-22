@@ -23,10 +23,7 @@ import (
 func TestGoKernelPacketFragments(t *testing.T) {
 	configs := []kernelStackConfig{{mtu: 1500}}
 	if runtime.GOOS == "linux" {
-		configs = append(configs, kernelStackConfig{mtu: 1500, multiQueue: true}, kernelStackConfig{mtu: 1500, gso: true, multiQueue: true})
-	}
-	if runtime.GOOS != "windows" {
-		configs = append(configs, kernelStackConfig{mtu: 1500, memoryLink: true})
+		configs = append(configs, kernelStackConfig{mtu: 1500, multiQueue: true}, kernelStackConfig{mtu: 1500, gso: true, multiQueue: true}, kernelStackConfig{mtu: 1500, memoryLink: true})
 	}
 	for _, config := range configs {
 		t.Run(fmt.Sprintf("gso=%v/mq=%v/memory=%v", config.gso, config.multiQueue, config.memoryLink), func(configTest *testing.T) {
