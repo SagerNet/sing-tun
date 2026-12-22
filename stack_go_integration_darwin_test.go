@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -89,7 +88,7 @@ func TestGoKernelDeviceBackpressure(t *testing.T) {
 		for _, shutdown := range []bool{false, true} {
 			t.Run(fmt.Sprintf("mtu=%d/shutdown=%v", mtu, shutdown), func(test *testing.T) {
 				fixture := newKernelStackFixture(test, kernelStackConfig{mtu: mtu, prepare: prepareKernelNetif})
-				platform := fixture.stack.engines[0].platformIO.(*goDarwinIO)
+				platform := kernelUnwrapPlatformIO[*goDarwinIO](fixture.stack.engines[0].platformIO)
 				if !platform.netif {
 					test.Fatal("utun netif was not enabled")
 				}
@@ -133,8 +132,8 @@ func TestGoKernelDeviceBackpressure(t *testing.T) {
 					go func() {
 						<-start
 						data, err := io.ReadAll(io.LimitReader(client, int64(len(payload)+1)))
-						if err == nil && !bytes.Equal(data, payload) {
-							err = E.New("device backpressure payload mismatch")
+						if err == nil {
+							err = kernelCheckPayload(client, data, payload)
 						}
 						read <- err
 					}()

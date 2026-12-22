@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,13 +24,13 @@ func dialKernel(t *testing.T, fixture *kernelStackFixture, ipv6 bool) (*GoConn, 
 	listener, address := kernelListen(t, fixture, ipv6)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), address)
+	conn, err := fixture.dialTCP(t, ctx, fixture.kernelAddress(ipv6).Next(), address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	return conn, kernelAcceptTCP(t, listener)
+	return conn, kernelAcceptTCP(t, fixture, listener)
 }
 
 func openConnection(t *testing.T, fixture *kernelStackFixture, ipv6 bool, dialed bool) (*GoConn, *net.TCPConn, uint16) {
@@ -417,6 +416,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 				test.Fatal(err)
 			}
 			defer peer.Close()
+			fixture.diagnostics.registerConn(test, socket, peer)
+			test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 			peer.SetDeadline(time.Now().Add(3 * time.Second))
 			target := socket.LocalAddr().(*net.UDPAddr).AddrPort()
 			for index := range 64 {
@@ -437,8 +438,9 @@ func TestGoUDPReadBuffer(t *testing.T) {
 					}
 					break
 				}
-				if !bytes.Equal(storage[:n], kernelPayload(1000, uint32(received+1))) {
-					test.Fatalf("datagram %d out of order or corrupted", received)
+				expected := kernelPayload(1000, uint32(received+1))
+				if err = kernelCheckPayload(socket, storage[:n], expected); err != nil {
+					test.Fatalf("datagram %d out of order or corrupted: %v", received, err)
 				}
 				received++
 			}
@@ -455,8 +457,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 			if err != nil {
 				test.Fatal("after draining the queue:", err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("datagram after draining carried %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(socket, storage[:n], payload); err != nil {
+				test.Fatalf("datagram after draining carried %d bytes with corrupted payload: %v", n, err)
 			}
 			_, err = socket.WriteToUDPAddrPort(storage[:n], source)
 			if err != nil {
@@ -466,8 +468,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 			if err != nil {
 				test.Fatal(err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("reply carried %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(peer, storage[:n], payload); err != nil {
+				test.Fatalf("reply carried %d bytes with corrupted payload: %v", n, err)
 			}
 		})
 	}

@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"maps"
@@ -79,7 +78,10 @@ func TestGoKernelTCPLifecycle(t *testing.T) {
 								go func() { written <- kernelTCPWrite(server, payload, writer == "buffer") }()
 								received := make([]byte, len(payload))
 								_, err := io.ReadFull(client, received)
-								if err != nil || !bytes.Equal(received, payload) {
+								if err == nil {
+									err = kernelCheckPayload(client, received, payload)
+								}
+								if err != nil {
 									test.Fatalf("stream before close: %v", err)
 								}
 								err = kernelTCPResult(test, written, "write before close")
@@ -175,7 +177,10 @@ func TestGoKernelTCPSendBudget(t *testing.T) {
 						expected := slices.Concat(overlapping, payload)
 						received := make([]byte, len(expected))
 						_, err = io.ReadFull(client, received)
-						if err != nil || !bytes.Equal(received, expected) {
+						if err == nil {
+							err = kernelCheckPayload(client, received, expected)
+						}
+						if err != nil {
 							test.Fatalf("stream after ACK backpressure: %v", err)
 						}
 						traffic.await(test, server, "send budget stream ACK processing", func(flow kernelTCPFlow) bool {
@@ -214,8 +219,9 @@ func TestGoKernelTCPWaiting(t *testing.T) {
 				go func() {
 					received := make([]byte, len(warmup)+len(payload))
 					_, readErr := io.ReadFull(client, received)
-					if readErr == nil && !bytes.Equal(received, slices.Concat(warmup, payload)) {
-						readErr = io.ErrUnexpectedEOF
+					if readErr == nil {
+						expected := slices.Concat(warmup, payload)
+						readErr = kernelCheckPayload(client, received, expected)
 					}
 					readResult <- readErr
 				}()
@@ -355,7 +361,10 @@ func TestGoKernelTCPRecovery(t *testing.T) {
 									}
 									received := make([]byte, length)
 									n, readErr := io.ReadFull(client, received)
-									if readErr != nil || !bytes.Equal(received, payload) {
+									if readErr == nil {
+										readErr = kernelCheckPayload(client, received, payload)
+									}
+									if readErr != nil {
 										flow := traffic.snapshot(conn.key)
 										test.Fatalf("round %d: delivered %d/%d bytes: %v; invariant=%q; recent TCP events: %+v", round, n, length, readErr, flow.failure, flow.events[max(0, len(flow.events)-16):])
 									}

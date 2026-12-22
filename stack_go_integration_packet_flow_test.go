@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -60,8 +59,8 @@ func TestGoKernelPacketFragments(t *testing.T) {
 								}
 								storage := make([]byte, 65535)
 								n, err := client.Read(storage)
-								if err == nil && !bytes.Equal(storage[:n], payload) {
-									err = E.New("reassembled ", n, "/", len(payload), " bytes with corrupted payload")
+								if err == nil {
+									err = kernelCheckPayload(client, storage[:n], payload)
 								}
 								if err != nil {
 									err = E.Cause(err, "receive fragments for session ", index)
@@ -214,6 +213,8 @@ func TestGoKernelPacketMapping(t *testing.T) {
 								test.Fatal(err)
 							}
 							test.Cleanup(func() { client.Close() })
+							fixture.diagnostics.registerConn(test, client)
+							test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 							client.SetDeadline(time.Now().Add(3 * time.Second))
 							port := uint16(20000 + 8*fixture.port.Add(1))
 							peers := []M.Socksaddr{
@@ -241,6 +242,7 @@ func TestGoKernelPacketMapping(t *testing.T) {
 									select {
 									case conn = <-accepted:
 										test.Cleanup(func() { conn.Close() })
+										fixture.diagnostics.registerConn(test, conn)
 									case <-time.After(time.Second):
 										test.Fatal("missing independent UDP session")
 									}
@@ -251,9 +253,11 @@ func TestGoKernelPacketMapping(t *testing.T) {
 								conn.SetReadDeadline(time.Now().Add(time.Second))
 								buffer := buf.NewPacket()
 								destination, readErr := conn.ReadPacket(buffer)
-								matches := bytes.Equal(buffer.Bytes(), payload)
+								if readErr == nil {
+									readErr = kernelCheckPayload(conn, buffer.Bytes(), payload)
+								}
 								buffer.Release()
-								if readErr != nil || !matches || destination != peer {
+								if readErr != nil || destination != peer {
 									test.Fatalf("mapping peer %d: destination=%v: %v", index, destination, readErr)
 								}
 							}
@@ -284,7 +288,10 @@ func TestGoKernelPacketMapping(t *testing.T) {
 								data := make([]byte, 16)
 								n, source, readErr := client.ReadFromUDPAddrPort(data)
 								if allowed {
-									if readErr != nil || !bytes.Equal(data[:n], payload) || source != peer.AddrPort() {
+									if readErr == nil {
+										readErr = kernelCheckPayload(client, data[:n], payload)
+									}
+									if readErr != nil || source != peer.AddrPort() {
 										test.Fatalf("allowed return peer %d: source=%v: %v", index, source, readErr)
 									}
 								} else {
@@ -334,7 +341,10 @@ func TestGoKernelPacketLifetime(t *testing.T) {
 				}
 				buffer.Reset()
 				_, err = active.ReadPacket(buffer)
-				if err != nil || !bytes.Equal(buffer.Bytes(), payload) {
+				if err == nil {
+					err = kernelCheckPayload(active, buffer.Bytes(), payload)
+				}
+				if err != nil {
 					test.Fatalf("active UDP session expired: %v", err)
 				}
 			}

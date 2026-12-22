@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -98,6 +97,8 @@ func TestGoKernelHandshake(t *testing.T) {
 						test.Fatal(result.err)
 					}
 					defer result.conn.Close()
+					fixture.diagnostics.registerConn(test, server, result.conn)
+					test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 					result.conn.SetDeadline(time.Now().Add(3 * time.Second))
 					err := kernelTransfer(server, result.conn, kernelPayload(32769, 157), true)
 					if err != nil {
@@ -170,7 +171,10 @@ func TestGoKernelHalfClose(t *testing.T) {
 			}
 			data := make([]byte, len(marker))
 			_, err = io.ReadFull(client, data)
-			if err != nil || !bytes.Equal(data, marker) {
+			if err == nil {
+				err = kernelCheckPayload(client, data, marker)
+			}
+			if err != nil {
 				test.Fatal("upstream data before reset:", err)
 			}
 			upstream.SetLinger(0)
@@ -216,7 +220,10 @@ func TestGoKernelClose(t *testing.T) {
 				scenarioTest.Fatal(err)
 			}
 			data, err := io.ReadAll(conn)
-			if err != nil || !bytes.Equal(data, payload) {
+			if err == nil {
+				err = kernelCheckPayload(conn, data, payload)
+			}
+			if err != nil {
 				scenarioTest.Fatalf("drain ipv6=%v bytes=%d: %v", ipv6, len(data), err)
 			}
 		}
@@ -392,8 +399,8 @@ func TestGoKernelDeadline(t *testing.T) {
 							result := kernelIOResult{err: err}
 							if buffer != nil {
 								result.n = buffer.Len()
-								if !bytes.Equal(buffer.Bytes(), payload) {
-									result.err = E.New("read waiter payload mismatch")
+								if payloadErr := kernelCheckPayload(server, buffer.Bytes(), payload); payloadErr != nil {
+									result.err = payloadErr
 								}
 								buffer.ExtendHeader(91)
 								buffer.Extend(73)
@@ -403,8 +410,8 @@ func TestGoKernelDeadline(t *testing.T) {
 						}
 						data := make([]byte, len(payload))
 						n, err := io.ReadFull(server, data)
-						if err == nil && !bytes.Equal(data, payload) {
-							err = E.New("read payload mismatch")
+						if err == nil {
+							err = kernelCheckPayload(server, data, payload)
 						}
 						return kernelIOResult{n: n, err: err}
 					}
@@ -477,7 +484,10 @@ func TestGoKernelDeadline(t *testing.T) {
 						client.SetReadBuffer(4 << 20)
 						data := make([]byte, len(payload))
 						n, err := io.ReadFull(client, data)
-						if err != nil || !bytes.Equal(data, payload) {
+						if err == nil {
+							err = kernelCheckPayload(client, data, payload)
+						}
+						if err != nil {
 							select {
 							case result := <-completed:
 								test.Logf("writer after deadline change: accepted=%d: %v", result.n, result.err)

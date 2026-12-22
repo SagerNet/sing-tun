@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -36,6 +35,8 @@ func TestGoListenTCP(t *testing.T) {
 					test.Fatal(err)
 				}
 				defer conn.Close()
+				fixture.diagnostics.registerConn(test, kernel, conn)
+				test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
 				if conn.LocalAddr().String() != listener.Addr().String() {
 					test.Fatalf("accepted local address %s, listener %s", conn.LocalAddr(), listener.Addr())
@@ -152,6 +153,8 @@ func TestGoListenUDPPort(t *testing.T) {
 				test.Fatal(err)
 			}
 			defer peer.Close()
+			fixture.diagnostics.registerConn(test, socket, peer)
+			test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 			peer.SetDeadline(time.Now().Add(3 * time.Second))
 			payload := kernelPayload(1200, 21)
 			_, err = peer.WriteToUDPAddrPort(payload, local)
@@ -163,8 +166,8 @@ func TestGoListenUDPPort(t *testing.T) {
 			if err != nil {
 				test.Fatal(err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("received %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(socket, storage[:n], payload); err != nil {
+				test.Fatalf("received %d bytes with corrupted payload: %v", n, err)
 			}
 			_, err = socket.WriteToUDPAddrPort(storage[:n], source)
 			if err != nil {
@@ -174,8 +177,8 @@ func TestGoListenUDPPort(t *testing.T) {
 			if err != nil {
 				test.Fatal(err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("reply carried %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(peer, storage[:n], payload); err != nil {
+				test.Fatalf("reply carried %d bytes with corrupted payload: %v", n, err)
 			}
 		})
 	}

@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -33,6 +32,8 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 			streamTest.Fatal(err)
 		}
 		defer peer.Close()
+		fixture.diagnostics.registerConn(streamTest, peer)
+		streamTest.Cleanup(func() { fixture.diagnostics.captureOnFailure(streamTest) })
 		peer.SetDeadline(time.Now().Add(3 * time.Second))
 		closed := make(chan error, 1)
 		owner := &kernelSocket{TCPConn: upstream}
@@ -49,7 +50,10 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 		}
 		data := make([]byte, len(payload))
 		_, err = io.ReadFull(peer, data)
-		if err != nil || !bytes.Equal(data, payload) {
+		if err == nil {
+			err = kernelCheckPayload(peer, data, payload)
+		}
+		if err != nil {
 			streamTest.Fatalf("spliced TCP upload: %v", err)
 		}
 		err = upstream.SetDeadline(time.Now().Add(-time.Second))
@@ -61,7 +65,10 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 			streamTest.Fatal(err)
 		}
 		_, err = io.ReadFull(client, data)
-		if err != nil || !bytes.Equal(data, payload) {
+		if err == nil {
+			err = kernelCheckPayload(client, data, payload)
+		}
+		if err != nil {
 			streamTest.Fatalf("spliced TCP download after original connection closed: %v", err)
 		}
 		owner.Close()
@@ -85,6 +92,8 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 		}
 		defer peer.Close()
 		peer.SetDeadline(time.Now().Add(3 * time.Second))
+		fixture.diagnostics.registerConn(packetTest, peer)
+		packetTest.Cleanup(func() { fixture.diagnostics.captureOnFailure(packetTest) })
 		upstream, err := net.DialUDP("udp4", nil, peer.LocalAddr().(*net.UDPAddr))
 		if err != nil {
 			packetTest.Fatal(err)
@@ -107,7 +116,10 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 		}
 		data := make([]byte, len(payload))
 		n, source, err := peer.ReadFromUDP(data)
-		if err != nil || !bytes.Equal(data[:n], payload) {
+		if err == nil {
+			err = kernelCheckPayload(peer, data[:n], payload)
+		}
+		if err != nil {
 			packetTest.Fatalf("spliced UDP upload: %v", err)
 		}
 		err = upstream.SetDeadline(time.Now().Add(-time.Second))
@@ -119,7 +131,10 @@ func TestGoKernelSpliceOwnership(t *testing.T) {
 			packetTest.Fatal(err)
 		}
 		n, err = client.Read(data)
-		if err != nil || !bytes.Equal(data[:n], payload) {
+		if err == nil {
+			err = kernelCheckPayload(client, data[:n], payload)
+		}
+		if err != nil {
 			packetTest.Fatalf("spliced UDP download after original connection closed: %v", err)
 		}
 		owner.Close()
