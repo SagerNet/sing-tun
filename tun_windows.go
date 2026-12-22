@@ -18,6 +18,8 @@ import (
 	"github.com/sagernet/sing-tun/internal/winsys"
 	"github.com/sagernet/sing-tun/internal/wintun"
 	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/windnsapi"
@@ -526,6 +528,26 @@ retry:
 }
 
 func (t *NativeTun) ReadFunc(block func(b []byte)) error {
+	return t.readPackets(func(packet []byte) bool {
+		block(packet)
+		return false
+	})
+}
+
+func (t *NativeTun) BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffer, error) {
+	var packets []*buf.Buffer
+	err := t.readPackets(func(packet []byte) bool {
+		buffer := buf.NewSize(frontHeadroom + len(packet) + rearHeadroom)
+		buffer.Resize(frontHeadroom, 0)
+		common.Must1(buffer.Write(packet))
+		packets = append(packets, buffer)
+		return len(packets) < bufio.DefaultPacketReadBatchSize
+	})
+	return packets, err
+}
+
+func (t *NativeTun) readPackets(block func([]byte) bool) error {
+	var received bool
 	t.running.Add(1)
 	defer t.running.Done()
 retry:
@@ -542,23 +564,29 @@ retry:
 		switch errno {
 		case 0:
 			packetSize := len(packet)
-			block(packet)
+			more := block(packet)
 			t.session.ReleaseReceivePacket(packet)
 			t.rate.update(uint64(packetSize))
-			return nil
+			if !more {
+				return nil
+			}
+			received = true
 		case windows.ERROR_NO_MORE_ITEMS:
+			if received {
+				return nil
+			}
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
 				windows.WaitForSingleObject(t.readWait, windows.INFINITE)
 				goto retry
 			}
 			procyield(1)
-			continue
 		case windows.ERROR_HANDLE_EOF:
 			return os.ErrClosed
 		case windows.ERROR_INVALID_DATA:
 			return errors.New("send ring corrupt")
+		default:
+			return E.Cause(errno, "read packet")
 		}
-		return fmt.Errorf("read failed: %w", errno)
 	}
 }
 
