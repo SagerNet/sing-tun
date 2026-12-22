@@ -110,6 +110,19 @@ func (e *goEngine) handleDial(conn *GoConn) {
 	conn.sendISN = e.initialSequence(key, now)
 	conn.lastActivity = now
 	conn.initializeMSS()
+	e.sendInitialSyn(conn, now)
+}
+
+func (e *goEngine) sendPendingSyns() {
+	now := e.coarseTime.Load()
+	for _, conn := range e.flows {
+		if conn.state == goTCPSynSent && !conn.dead && !conn.peer.Addr.IsMulticast() {
+			e.sendInitialSyn(conn, now)
+		}
+	}
+}
+
+func (e *goEngine) sendInitialSyn(conn *GoConn, now int64) {
 	conn.buildHandshake(true, true, header.TCPFlagSyn, 0)
 	err := goIgnoreDropped(conn.engine.platformIO.writePacket(conn.handshakeImage[:conn.handshakeLength], ForwardFrameMeta{}))
 	if err != nil {

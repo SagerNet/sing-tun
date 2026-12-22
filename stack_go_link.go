@@ -176,13 +176,18 @@ func (t *goLink) routerAddress() netip.Addr {
 	return netip.AddrFrom16(header.LinkLocalAddr(tcpip.LinkAddress(t.gatewayMAC[:])).As16())
 }
 
-func (t *goLink) learnPeer(source []byte) {
-	if t.peerMACFixed || source[0]&1 != 0 {
+func (o *goLinkIO) learnPeer(source []byte) {
+	if o.link.peerMACFixed || source[0]&1 != 0 {
 		return
 	}
 	packed := goPackMAC(source)
-	if packed != 0 && t.peerMAC.Load() != packed {
-		t.peerMAC.Store(packed)
+	previous := o.link.peerMAC.Load()
+	if packed == 0 || previous == packed {
+		return
+	}
+	o.link.peerMAC.Store(packed)
+	if previous == 0 {
+		o.stack.engines[0].sendPendingSyns()
 	}
 }
 
@@ -309,7 +314,7 @@ func (o *goLinkIO) receiveLink(buffer *buf.Buffer) (ForwardFrameMeta, bool) {
 			return meta, false
 		}
 		ethernet := header.Ethernet(buffer.To(header.EthernetMinimumSize))
-		o.link.learnPeer(ethernet[header.EthernetAddressSize : 2*header.EthernetAddressSize])
+		o.learnPeer(ethernet[header.EthernetAddressSize : 2*header.EthernetAddressSize])
 		etherType := ethernet.Type()
 		buffer.Advance(header.EthernetMinimumSize)
 		packet := buffer.Bytes()
