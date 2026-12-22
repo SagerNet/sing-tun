@@ -155,6 +155,10 @@ func (w *dnsHijackPacketWriter) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) e
 	return w.writer.WritePacket(buffer, w.originalDestination)
 }
 
+func (w *dnsHijackPacketWriter) Upstream() any {
+	return w.writer
+}
+
 type dnsHijackPacketConn struct {
 	N.PacketConn
 	originalDestination  M.Socksaddr
@@ -174,4 +178,8 @@ func (c *dnsHijackPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 		destination = c.originalDestination
 	}
 	return c.PacketConn.WritePacket(buffer, destination)
+}
+
+func (c *dnsHijackPacketConn) Upstream() any {
+	return c.PacketConn
 }
