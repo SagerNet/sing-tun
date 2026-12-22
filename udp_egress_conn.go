@@ -1,20 +1,128 @@
 package tun
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
+
+type udpEgressConn struct {
+	stop             func()
+	anchor           udpEgressMember
+	port             uint16
+	access           sync.Mutex
+	state            atomic.Pointer[[]*udpEgressMember]
+	reader           udpEgressMemberReader
+	packetReader     atomic.Pointer[udpEgressReader[udpEgressPacket]]
+	readers          sync.WaitGroup
+	deadlineAccess   sync.Mutex
+	readDeadline     time.Time
+	interruptPending bool
+	fanIn            bool
+	changed          chan struct{}
+	done             chan struct{}
+}
+
+type udpEgressMember struct {
+	prefix netip.Prefix
+	conn   *net.UDPConn
+	writer N.PacketBatchWriter
+}
+
+func NewUDPEgressConn(anchor *net.UDPConn, options UDPEgressOptions) net.PacketConn {
+	c := &udpEgressConn{
+		anchor: udpEgressMember{
+			conn:   anchor,
+			writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(anchor)),
+		},
+		port:    anchor.LocalAddr().(*net.UDPAddr).AddrPort().Port(),
+		changed: make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+	c.stop = WatchUDPEgress(options, c.addMember)
+	return c
+}
+
+func (c *udpEgressConn) lookup(destination netip.Addr) *udpEgressMember {
+	if members := c.state.Load(); members != nil {
+		address := destination.Unmap()
+		for _, member := range *members {
+			if member.prefix.Contains(address) {
+				return member
+			}
+		}
+	}
+	return &c.anchor
+}
+
+func (c *udpEgressConn) addMember(prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
+	network := "udp4"
+	if prefix.Addr().Is6() {
+		network = "udp6"
+	}
+	listenConfig := net.ListenConfig{Control: control.Append(control.DisableUDPNetReset(), memberControl)}
+	packetConn, err := listenConfig.ListenPacket(context.Background(), network, netip.AddrPortFrom(prefix.Addr(), c.port).String())
+	if err != nil {
+		return nil, err
+	}
+	member := &udpEgressMember{
+		prefix: prefix.Masked(),
+		conn:   packetConn.(*net.UDPConn),
+		writer: bufio.NewPacketBatchWriter(bufio.NewPacketConn(packetConn)),
+	}
+	c.access.Lock()
+	defer c.access.Unlock()
+	var members []*udpEgressMember
+	if current := c.state.Load(); current != nil {
+		members = slices.Clone(*current)
+	}
+	members = append(members, member)
+	slices.SortFunc(members, func(firstMember, secondMember *udpEgressMember) int {
+		return secondMember.prefix.Bits() - firstMember.prefix.Bits()
+	})
+	c.setMembers(members)
+	if c.reader != nil {
+		c.reader.startMember(member.conn)
+	}
+	return func() {
+		c.access.Lock()
+		defer c.access.Unlock()
+		members := slices.Clone(*c.state.Load())
+		index := slices.Index(members, member)
+		c.setMembers(slices.Delete(members, index, index+1))
+		member.conn.Close()
+	}, nil
+}
+
+func (c *udpEgressConn) setMembers(members []*udpEgressMember) {
+	hadMembers := c.state.Load() != nil
+	if len(members) == 0 {
+		c.state.Store(nil)
+	} else {
+		c.state.Store(&members)
+	}
+	if c.reader != nil && hadMembers != (len(members) > 0) {
+		select {
+		case c.changed <- struct{}{}:
+		default:
+		}
+		c.interruptRead()
+	}
+}
 
 const udpEgressBufferSize = 65535
 
@@ -171,12 +279,14 @@ func (r *udpEgressReader[T]) stopFanIn() {
 }
 
 func (c *udpEgressConn) attachReaderLocked(reader udpEgressMemberReader) {
-	if c.reader != nil || c.members == nil {
+	if c.reader != nil {
 		return
 	}
 	c.reader = reader
-	for _, member := range c.members {
-		reader.startMember(member.conn)
+	if members := c.state.Load(); members != nil {
+		for _, member := range *members {
+			reader.startMember(member.conn)
+		}
 	}
 }
 
@@ -415,19 +525,16 @@ func (c *udpEgressConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (c *udpEgressConn) Close() error {
+	c.stop()
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.members == nil {
+	select {
+	case <-c.done:
 		return nil
+	default:
 	}
-	c.options.InterfaceFinder.UnregisterInterfaceUpdateCallback(c.finderElement)
-	c.state.Store(nil)
 	close(c.done)
 	err := c.anchor.conn.Close()
-	for _, member := range c.members {
-		member.conn.Close()
-	}
-	c.members = nil
 	c.readers.Wait()
 	return err
 }
