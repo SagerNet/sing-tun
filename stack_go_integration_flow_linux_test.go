@@ -156,16 +156,19 @@ func TestGoKernelSACKReneging(t *testing.T) {
 			test.Parallel()
 			fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{mtu: 1500}, kernelTCPConfig{})
 			client, server := fixture.pair(test, ipv6)
-			traffic.setFilter(server, func(event kernelTCPEvent) kernelTCPAction {
-				return kernelTCPAction{drop: event.outgoing && event.sequence == 1 && event.end > event.sequence}
-			})
 			mss := int(server.effectiveMSS.Load())
 			payload := kernelPayload(8*mss, 137)
+			retained := goSackBlock{start: uint64(mss + 1), end: uint64(len(payload) + 1)}
+			traffic.setFilter(server, func(event kernelTCPEvent) kernelTCPAction {
+				if !event.outgoing {
+					return kernelTCPAction{drop: len(event.sacks) > 0 && !slices.Contains(event.sacks, retained)}
+				}
+				return kernelTCPAction{drop: event.sequence == 1 && event.end > event.sequence}
+			})
 			_, err := server.Write(payload)
 			if err != nil {
 				test.Fatal(err)
 			}
-			retained := goSackBlock{start: uint64(mss + 1), end: uint64(len(payload) + 1)}
 			traffic.await(test, server, "kernel SACK of queued out-of-order data", func(flow kernelTCPFlow) bool {
 				return slices.ContainsFunc(flow.events, func(event kernelTCPEvent) bool {
 					return !event.outgoing && slices.Contains(event.sacks, retained)
