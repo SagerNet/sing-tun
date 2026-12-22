@@ -20,7 +20,9 @@ lint:
 lint_install:
 	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
 
+TEST_ARGS ?=
+
 test:
 	go build -v .
 	#go test -bench=. ./internal/checksum_test
-	go test -v $(TEST_FLAGS) .
+	go test -v $(TEST_FLAGS) . $(TEST_ARGS)

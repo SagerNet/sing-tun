@@ -21,7 +21,6 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -56,14 +55,18 @@ type kernelDevice struct {
 	tun     Tun
 	options Options
 	port    atomic.Uint32
+	log     *kernelTraceLog
 }
 
 type kernelStackFixture struct {
 	*kernelDevice
 	stack                *Go
+	diagnostics          *kernelDiagnostics
 	memoryTun            *MemoryTun
 	bridge               *memoryBridge
 	access               sync.Mutex
+	connAccess           sync.Mutex
+	connRecords          []kernelConnRecord
 	tcp                  map[uint16]chan kernelAccept
 	udp                  map[uint16]chan N.PacketConn
 	dialer               net.Dialer
@@ -80,6 +83,7 @@ func newKernelDevice(t *testing.T, config kernelStackConfig) *kernelDevice {
 	if index >= 1<<14 {
 		t.Fatal("test interface address range exhausted")
 	}
+	traceLog := newKernelTraceLog()
 	fixture := &kernelDevice{
 		options: Options{
 			MTU:                       config.mtu,
@@ -89,8 +93,9 @@ func newKernelDevice(t *testing.T, config kernelStackConfig) *kernelDevice {
 			Inet6Address:              []netip.Prefix{netip.MustParsePrefix(fmt.Sprintf("fd73:ab91:%x::1/64", index))},
 			EXP_ExternalConfiguration: true,
 			EXP_MultiPendingPackets:   true,
-			Logger:                    logger.NOP(),
+			Logger:                    traceLog,
 		},
+		log: traceLog,
 	}
 	if runtime.GOOS != "darwin" {
 		fixture.options.Name = fmt.Sprintf("gotest%d", index)
@@ -134,6 +139,7 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		handshake:            config.handshake,
 		kernelDevice:         device,
 	}
+	fixture.diagnostics = newKernelDiagnostics(fixture)
 	if fixture.dialer.Timeout == 0 {
 		fixture.dialer.Timeout = 3 * time.Second
 	}
@@ -153,7 +159,7 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 	}
 	stackOptions := StackOptions{
 		Context: config.ctx, Tun: stackTun, TunOptions: fixture.options,
-		Handler: handler, Logger: logger.NOP(), UDPTimeout: time.Minute, ICMPTimeout: time.Minute,
+		Handler: handler, Logger: fixture.log, UDPTimeout: time.Minute, ICMPTimeout: time.Minute,
 		UDPMapping: config.udpMapping, UDPFiltering: config.udpFiltering,
 		TCPCongestionControl: config.congestion,
 	}
@@ -171,6 +177,9 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		}
 		stack = fixture.stack
 	}
+	if fixture.stack != nil {
+		fixture.diagnostics.attachStack(fixture.stack)
+	}
 	if config.prepareStack != nil {
 		if fixture.stack == nil {
 			t.Fatal("prepareStack requires the Go stack")
@@ -182,6 +191,7 @@ func newKernelStackFixture(t *testing.T, config kernelStackConfig) *kernelStackF
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stack.Close() })
+	t.Cleanup(func() { fixture.diagnostics.captureOnFailure(t) })
 	return fixture
 }
 
@@ -351,6 +361,7 @@ func (f *kernelStackFixture) NewConnectionEx(_ context.Context, conn net.Conn, _
 		return
 	}
 	goConn := conn.(*GoConn)
+	f.registerGoConn(goConn)
 	goConn.SetDeadline(time.Now().Add(10 * time.Second))
 	var err error
 	if f.handshake != nil {
@@ -405,6 +416,8 @@ func (f *kernelStackFixture) pair(t *testing.T, ipv6 bool) (*net.TCPConn, *GoCon
 			t.Fatal(result.err)
 		}
 		t.Cleanup(func() { result.conn.Close() })
+		f.diagnostics.registerConn(t, conn, result.conn)
+		t.Cleanup(func() { f.diagnostics.captureOnFailure(t) })
 		return conn.(*net.TCPConn), result.conn
 	case <-time.After(3 * time.Second):
 		t.Fatal("Go connection handshake did not complete")
@@ -491,6 +504,8 @@ func (f *kernelStackFixture) splicePair(t *testing.T, ipv6 bool) (*net.TCPConn, 
 	if !spliced {
 		t.Fatal("splice refused")
 	}
+	f.diagnostics.registerConn(t, client, peer)
+	t.Cleanup(func() { f.diagnostics.captureOnFailure(t) })
 	return client, peer, upload, download
 }
 
@@ -534,8 +549,9 @@ func kernelTransfer(sender net.Conn, receiver net.Conn, payload []byte, buffered
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(data, payload) {
-		return E.New("payload mismatch: received ", len(data), " bytes, wanted ", len(payload))
+	err = kernelCheckPayload(receiver, data, payload)
+	if err != nil {
+		return err
 	}
 	return <-written
 }
@@ -613,8 +629,8 @@ func TestGoKernelStream(t *testing.T) {
 							buffer.Extend(73)
 							buffer.Release()
 						}
-						if !bytes.Equal(data, payload) {
-							scenarioTest.Fatalf("read waiter received %d/%d", len(data), len(payload))
+						if err := kernelCheckPayload(client, data, payload); err != nil {
+							scenarioTest.Fatalf("read waiter received %d/%d: %v", len(data), len(payload), err)
 						}
 						writeErr := <-written
 						if writeErr != nil {
@@ -755,14 +771,17 @@ func kernelFlowRead(conn net.Conn, payload []byte, buffered bool) error {
 			data = storage[:n]
 		}
 		end := offset + len(data)
-		matches := end <= len(payload) && bytes.Equal(data, payload[offset:min(end, len(payload))])
+		expected := payload[min(offset, len(payload)):]
+		if end <= len(payload) {
+			expected = payload[offset:end]
+		}
 		if buffer != nil {
 			buffer.ExtendHeader(91)
 			buffer.Extend(73)
 			buffer.Release()
 		}
-		if !matches {
-			return E.New("flow mismatch at byte ", offset)
+		if payloadErr := kernelCheckPayload(conn, data, expected); payloadErr != nil {
+			return E.Cause(payloadErr, "flow at byte ", offset)
 		}
 		offset = end
 		if err == io.EOF && offset == len(payload) {
@@ -810,6 +829,7 @@ func kernelWrapTransfer(sender net.Conn, receiver net.Conn, buffered bool) error
 	const total = uint64(1)<<32 | 123
 	const blockSize = 32768
 	pattern := kernelPayload(blockSize, 53)
+	expected := bytes.Clone(pattern)
 	completed := make(chan error, 1)
 	go func() {
 		block := bytes.Clone(pattern)
@@ -840,8 +860,9 @@ func kernelWrapTransfer(sender net.Conn, receiver net.Conn, buffered bool) error
 		if err != nil {
 			return E.Cause(err, "read sequence offset ", offset)
 		}
-		if binary.BigEndian.Uint64(block) != offset || !bytes.Equal(block[8:length], pattern[8:length]) {
-			return E.New("sequence data mismatch at ", offset)
+		binary.BigEndian.PutUint64(expected, offset)
+		if err = kernelCheckPayload(receiver, block[:length], expected[:length]); err != nil {
+			return E.Cause(err, "sequence offset ", offset)
 		}
 		offset += length
 	}
@@ -850,4 +871,16 @@ func kernelWrapTransfer(sender net.Conn, receiver net.Conn, buffered bool) error
 		return E.New("sequence stream end: ", err)
 	}
 	return <-completed
+}
+
+func (f *kernelStackFixture) dialTCP(t *testing.T, ctx context.Context, source netip.Addr, destination netip.AddrPort) (*GoConn, error) {
+	t.Helper()
+	conn, err := f.stack.DialTCP(ctx, source, destination)
+	if err != nil {
+		return nil, err
+	}
+	f.registerGoConn(conn)
+	f.diagnostics.registerConn(t, conn)
+	t.Cleanup(func() { f.diagnostics.captureOnFailure(t) })
+	return conn, nil
 }
