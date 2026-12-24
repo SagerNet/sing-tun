@@ -451,7 +451,17 @@ func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 }
 
 func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFrameMeta)) {
-	var unhandled []heldPacket
+	s.resumeJudged(func(packet []byte, meta ForwardFrameMeta, _ FlowVerdict) {
+		process(packet, meta)
+	})
+}
+
+func (s *ForwardStage) resumeJudged(process func(packet []byte, meta ForwardFrameMeta, verdict FlowVerdict)) {
+	type resumedPacket struct {
+		held    heldPacket
+		verdict FlowVerdict
+	}
+	var unhandled []resumedPacket
 	s.access.Lock()
 	if s.dispatcher.closed.Load() {
 		s.access.Unlock()
@@ -461,24 +471,37 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 	for _, judgement := range s.judged {
 		delete(s.judging, judgement.key)
 		s.held -= len(judgement.packets)
+		acceptInstalled := false
 		for index := range judgement.packets {
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
 			parsed.transport = parsed.transport[:held.transportLength]
-			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
+			var handled bool
+			if acceptInstalled && !parsed.fragment {
+				handled = false
+			} else {
+				handled = s.install(judgement, &parsed, held.packet, &held.meta, now)
+			}
 			if !handled {
-				unhandled = append(unhandled, *held)
+				if !judgement.exhausted && (judgement.verdict.Action == ActionAccept ||
+					(judgement.verdict.Action == ActionFlow && judgement.verdict.Port == nil) ||
+					(judgement.verdict.Action != ActionFlow && judgement.verdict.Action != ActionReject && judgement.verdict.Action != ActionDrop)) {
+					acceptInstalled = true
+				}
+				unhandled = append(unhandled, resumedPacket{held: *held, verdict: judgement.verdict})
 			}
 			if parsed.fragment {
-				unhandled = append(unhandled, s.resolveFragments(&parsed, judgement.key, handled, now)...)
+				for _, fragment := range s.resolveFragments(&parsed, judgement.key, handled, now) {
+					unhandled = append(unhandled, resumedPacket{held: fragment, verdict: judgement.verdict})
+				}
 			}
 		}
 	}
 	clear(s.judged)
 	s.judged = s.judged[:0]
 	s.access.Unlock()
-	for _, held := range unhandled {
-		process(held.packet, held.meta)
+	for _, item := range unhandled {
+		process(item.held.packet, item.held.meta, item.verdict)
 	}
 }
 
