@@ -47,6 +47,7 @@ type StackOptions struct {
 	Logger                 logger.Logger
 	ForwarderBindInterface bool
 	ForwardMulticast       bool
+	ForwardLoopback        bool
 	IncludeAllNetworks     bool
 	InterfaceFinder        control.InterfaceFinder
 	MemoryPressure         func() MemoryPressure
