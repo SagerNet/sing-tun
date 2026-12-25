@@ -109,6 +109,9 @@ const autoRouteUseSubRanges = runtime.GOOS == "darwin"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
 	var routeRanges []netip.Prefix
+	// With forwarding enabled, Windows can send the last SYN retransmission
+	// through another interface with the same route prefix.
+	addSplitRoutes := runtime.GOOS == "windows" && o.AutoRoute && len(o.Inet4RouteAddress) == 0 && len(o.Inet6RouteAddress) == 0
 	if len(o.Inet4Address) > 0 {
 		var inet4Ranges []netip.Prefix
 		if len(o.Inet4RouteAddress) > 0 {
@@ -144,6 +147,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet4RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet4Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv4Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom4([4]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet4Range := range inet4Ranges {
@@ -194,6 +203,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet6RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet6Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv6Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet6Range := range inet6Ranges {
