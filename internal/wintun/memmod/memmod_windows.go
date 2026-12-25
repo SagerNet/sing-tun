@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -37,6 +38,8 @@ type Module struct {
 	nameExports   map[string]uint16
 	entry         uintptr
 	blockedMemory *addressList
+	addressRange  *addressRange
+	runtimeFuncs  *windows.RUNTIME_FUNCTION
 }
 
 func (module *Module) BaseAddr() uintptr {
@@ -170,7 +173,10 @@ func (module *Module) registerExceptionHandlers() {
 		return
 	}
 	runtimeFuncs := (*windows.RUNTIME_FUNCTION)(unsafe.Pointer(module.codeBase + uintptr(directory.VirtualAddress)))
-	windows.RtlAddFunctionTable(runtimeFuncs, uint32(uintptr(directory.Size)/unsafe.Sizeof(*runtimeFuncs)), module.codeBase)
+	if !windows.RtlAddFunctionTable(runtimeFuncs, uint32(uintptr(directory.Size)/unsafe.Sizeof(*runtimeFuncs)), module.codeBase) {
+		return
+	}
+	module.runtimeFuncs = runtimeFuncs
 }
 
 func (module *Module) finalizeSections() error {
@@ -389,13 +395,16 @@ func (module *Module) buildNameExports() error {
 }
 
 type addressRange struct {
+	next  *addressRange
 	start uintptr
 	end   uintptr
 }
 
 var (
-	loadedAddressRanges         []addressRange
-	loadedAddressRangesMu       sync.RWMutex
+	loadedAddressRanges         atomic.Pointer[addressRange]
+	loadedAddressRangesMu       sync.Mutex
+	originalRtlPcToFileHeader   uintptr
+	rtlPcToFileHeaderHook       uintptr
 	haveHookedRtlPcToFileHeader sync.Once
 	hookRtlPcToFileHeaderResult error
 )
@@ -435,24 +444,13 @@ func hookRtlPcToFileHeader() error {
 	if *originalThunk == 0 {
 		return errors.New("RtlPcToFileHeader not found")
 	}
+	originalRtlPcToFileHeader = *thunk
 	var oldProtect uint32
 	err = windows.VirtualProtect(uintptr(unsafe.Pointer(thunk)), unsafe.Sizeof(*thunk), windows.PAGE_READWRITE, &oldProtect)
 	if err != nil {
 		return err
 	}
-	originalRtlPcToFileHeader := *thunk
-	*thunk = windows.NewCallback(func(pcValue uintptr, baseOfImage *uintptr) uintptr {
-		loadedAddressRangesMu.RLock()
-		for i := range loadedAddressRanges {
-			if pcValue >= loadedAddressRanges[i].start && pcValue < loadedAddressRanges[i].end {
-				pcValue = *thunk
-				break
-			}
-		}
-		loadedAddressRangesMu.RUnlock()
-		ret, _, _ := syscall.SyscallN(originalRtlPcToFileHeader, pcValue, uintptr(unsafe.Pointer(baseOfImage)))
-		return ret
-	})
+	atomic.StoreUintptr(thunk, rtlPcToFileHeaderHook)
 	err = windows.VirtualProtect(uintptr(unsafe.Pointer(thunk)), unsafe.Sizeof(*thunk), oldProtect, &oldProtect)
 	if err != nil {
 		return err
@@ -611,7 +609,8 @@ func LoadLibrary(data []byte) (module *Module, err error) {
 
 	// Register function PCs.
 	loadedAddressRangesMu.Lock()
-	loadedAddressRanges = append(loadedAddressRanges, addressRange{module.codeBase, module.codeBase + alignedImageSize})
+	module.addressRange = &addressRange{loadedAddressRanges.Load(), module.codeBase, module.codeBase + alignedImageSize}
+	loadedAddressRanges.Store(module.addressRange)
 	loadedAddressRangesMu.Unlock()
 	haveHookedRtlPcToFileHeader.Do(func() {
 		hookRtlPcToFileHeaderResult = hookRtlPcToFileHeader()
@@ -656,6 +655,14 @@ func (module *Module) Free() {
 			windows.FreeLibrary(handle)
 		}
 		module.modules = nil
+	}
+	if module.runtimeFuncs != nil {
+		windows.RtlDeleteFunctionTable(module.runtimeFuncs)
+		module.runtimeFuncs = nil
+	}
+	if module.addressRange != nil {
+		atomic.StoreUintptr(&module.addressRange.end, 0)
+		module.addressRange = nil
 	}
 	if module.codeBase != 0 {
 		windows.VirtualFree(module.codeBase, 0, windows.MEM_RELEASE)
