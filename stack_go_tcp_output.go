@@ -274,8 +274,8 @@ func (e *goEngine) transmitOnEngine(conn *GoConn, budget int) {
 	if budget > 0 {
 		e.inlineTransmitBudget = budget - written
 	}
-	if conn.retransmitDeadline == 0 && (armed || conn.hasOutstanding()) {
-		e.rearmRetransmit(conn)
+	if armed || conn.transmitTimer == goTransmitTimerNone && conn.hasOutstanding() {
+		e.handleRetransmitArm(conn)
 	}
 	e.maybeSendFin(conn)
 	switch result {
@@ -594,6 +594,8 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 		flightEmpty := sent == unacked
 		if flightEmpty {
 			flags |= goDescriptorTxStart
+			armed = true
+		} else if c.dataSegmentsOut.Load()-c.packetCreditBase.Load() == 1 {
 			armed = true
 		}
 		if !paced {

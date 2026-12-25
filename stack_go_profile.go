@@ -4,6 +4,7 @@ import "time"
 
 type goProfile struct {
 	receiveBase       uint64
+	receiveInitial    uint64
 	receiveMax        uint64
 	transmitMax       uint64
 	engineBurstBytes  int
@@ -20,6 +21,7 @@ type goProfile struct {
 var (
 	goCompactProfile = goProfile{
 		receiveBase:       32 << 10,
+		receiveInitial:    32 << 10,
 		receiveMax:        256 << 10,
 		transmitMax:       512 << 10,
 		engineBurstBytes:  256 << 10,
@@ -34,8 +36,9 @@ var (
 	}
 	goFullProfile = goProfile{
 		receiveBase:       64 << 10,
+		receiveInitial:    512 << 10,
 		receiveMax:        4 << 20,
-		transmitMax:       2 << 20,
+		transmitMax:       4 << 20,
 		engineBurstBytes:  1 << 20,
 		flowCapacity:      16384,
 		receiveBatchMin:   8,

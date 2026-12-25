@@ -597,7 +597,10 @@ type goSackBlock struct {
 	end   uint64
 }
 
-const goMaxOOORanges = 32
+const (
+	goMinOOORanges  = 100
+	goOOORangeBytes = 1 << 10
+)
 
 type goRange struct {
 	start uint64
@@ -606,94 +609,78 @@ type goRange struct {
 }
 
 type goRangeSet struct {
-	ranges [goMaxOOORanges]goRange
-	count  int
-	recent [3]uint64
+	ranges     []goRange
+	bytes      uint64
+	recent     [goMaxSackBlocksSent]uint64
+	unreported int
 }
 
-func (s *goRangeSet) insert(start uint64, end uint64, fin bool) bool {
-	index := 0
-	for index < s.count && s.ranges[index].end < start {
-		index++
+func (s *goRangeSet) search(end uint64) int {
+	return sort.Search(len(s.ranges), func(index int) bool { return s.ranges[index].end >= end })
+}
+
+func (s *goRangeSet) insert(start uint64, end uint64, fin bool, capacity uint64) bool {
+	index := s.search(start)
+	next := index
+	merged := goRange{start: start, end: end, fin: fin}
+	bytes := s.bytes
+	for next < len(s.ranges) && s.ranges[next].start <= end {
+		candidate := s.ranges[next]
+		merged.start = min(merged.start, candidate.start)
+		merged.end = max(merged.end, candidate.end)
+		merged.fin = merged.fin || candidate.fin
+		bytes -= candidate.end - candidate.start
+		next++
 	}
-	if index == s.count || s.ranges[index].start > end {
-		if s.count == goMaxOOORanges {
-			return false
-		}
-		copy(s.ranges[index+1:s.count+1], s.ranges[index:s.count])
-		s.ranges[index] = goRange{start: start, end: end, fin: fin}
-		s.count++
-		s.touch(start)
-		return true
+	bytes += merged.end - merged.start
+	if bytes > capacity || next == index && len(s.ranges) >= max(goMinOOORanges, int(capacity/goOOORangeBytes)) {
+		return false
 	}
-	mergedStart := min(start, s.ranges[index].start)
-	mergedEnd := end
-	mergedFin := fin
-	mergeEnd := index
-	for mergeEnd < s.count && s.ranges[mergeEnd].start <= end {
-		mergedEnd = max(mergedEnd, s.ranges[mergeEnd].end)
-		mergedFin = mergedFin || s.ranges[mergeEnd].fin
-		mergeEnd++
-	}
-	s.ranges[index] = goRange{start: mergedStart, end: mergedEnd, fin: mergedFin}
-	copy(s.ranges[index+1:], s.ranges[mergeEnd:s.count])
-	s.count -= mergeEnd - index - 1
-	s.touch(mergedStart)
+	s.ranges = slices.Replace(s.ranges, index, next, merged)
+	s.bytes = bytes
+	s.touch(merged.start)
 	return true
 }
 
 func (s *goRangeSet) touch(start uint64) {
-	if s.recent[0] == start {
-		return
+	index := slices.Index(s.recent[:], start)
+	if index < 0 {
+		index = len(s.recent) - 1
 	}
-	s.recent[2] = s.recent[1]
-	s.recent[1] = s.recent[0]
+	if index >= s.unreported {
+		s.unreported++
+	}
+	copy(s.recent[1:index+1], s.recent[:index])
 	s.recent[0] = start
 }
 
-func (s *goRangeSet) first() (goRange, bool) {
-	if s.count == 0 {
+func (s *goRangeSet) take(offset uint64) (goRange, bool) {
+	if len(s.ranges) == 0 || s.ranges[0].start > offset {
 		return goRange{}, false
 	}
-	return s.ranges[0], true
-}
-
-func (s *goRangeSet) removeBelow(offset uint64) {
-	kept := 0
-	for index := range s.count {
-		if s.ranges[index].end < offset || s.ranges[index].end == offset && !s.ranges[index].fin {
-			continue
-		}
-		s.ranges[kept] = s.ranges[index]
-		if s.ranges[kept].start < offset {
-			s.ranges[kept].start = offset
-		}
-		kept++
-	}
-	s.count = kept
+	front := s.ranges[0]
+	s.ranges = slices.Delete(s.ranges, 0, 1)
+	s.bytes -= front.end - front.start
+	return front, true
 }
 
 func (s *goRangeSet) overlap(start uint64, end uint64) (uint64, uint64, bool) {
-	for index := range s.count {
-		candidate := s.ranges[index]
-		if candidate.end <= start || candidate.start >= end {
-			continue
-		}
-		return max(start, candidate.start), min(end, candidate.end), true
+	index := s.search(start + 1)
+	if index == len(s.ranges) || s.ranges[index].start >= end {
+		return 0, 0, false
 	}
-	return 0, 0, false
-}
-
-func (s *goRangeSet) bytes() uint64 {
-	var total uint64
-	for index := range s.count {
-		total += s.ranges[index].end - s.ranges[index].start
-	}
-	return total
+	return max(start, s.ranges[index].start), min(end, s.ranges[index].end), true
 }
 
 func (s *goRangeSet) blocks(out *[goMaxSackBlocks]goSackBlock, base int) int {
 	emitted := base
+	if base > 0 {
+		index := s.search(out[0].end)
+		if index < len(s.ranges) && s.ranges[index].start <= out[0].start {
+			out[emitted] = goSackBlock{start: s.ranges[index].start, end: s.ranges[index].end}
+			emitted++
+		}
+	}
 	for _, start := range s.recent {
 		if emitted == goMaxSackBlocksSent {
 			break
@@ -701,19 +688,19 @@ func (s *goRangeSet) blocks(out *[goMaxSackBlocks]goSackBlock, base int) int {
 		if start == 0 || slices.ContainsFunc(out[base:emitted], func(block goSackBlock) bool { return block.start == start }) {
 			continue
 		}
-		found := slices.IndexFunc(s.ranges[:s.count], func(candidate goRange) bool { return candidate.start == start && candidate.end > start })
-		if found < 0 {
+		index := s.search(start + 1)
+		if index == len(s.ranges) || s.ranges[index].start != start {
 			continue
 		}
-		out[emitted] = goSackBlock{start: s.ranges[found].start, end: s.ranges[found].end}
+		out[emitted] = goSackBlock{start: start, end: s.ranges[index].end}
 		emitted++
 	}
-	for index := 0; index < s.count && emitted < goMaxSackBlocksSent; index++ {
+	for index := 0; index < len(s.ranges) && emitted < goMaxSackBlocksSent; index++ {
 		start := s.ranges[index].start
 		if start == s.ranges[index].end || slices.ContainsFunc(out[base:emitted], func(block goSackBlock) bool { return block.start == start }) {
 			continue
 		}
-		out[emitted] = goSackBlock{start: s.ranges[index].start, end: s.ranges[index].end}
+		out[emitted] = goSackBlock{start: start, end: s.ranges[index].end}
 		emitted++
 	}
 	return emitted

@@ -596,8 +596,10 @@ func (e *goEngine) handleEngage(conn *GoConn) {
 		e.detachConn(conn, E.Cause(err, "go: send SYN-ACK"), goDeathAbortLinger)
 		return
 	}
+	now := e.coarseTime.Load()
 	conn.handshakeAttempts = 0
-	conn.handshakeDeadline = e.coarseTime.Load() + int64(goSynAckRetransmit)
+	conn.handshakeStamp = now
+	conn.handshakeDeadline = now + int64(goSynAckRetransmit)
 	e.rearmTimer(conn)
 }
 
