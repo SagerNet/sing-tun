@@ -147,6 +147,7 @@ func (e *goEngine) retransmitSyn(conn *GoConn, now int64) {
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: resend SYN"))
 	}
+	conn.handshakeStamp = 0
 	conn.handshakeDeadline = now + int64(goSynRetransmit)<<conn.handshakeAttempts
 	e.rearmTimer(conn)
 }
@@ -187,10 +188,6 @@ func (e *goEngine) inputSynSent(conn *GoConn, parsed *forwardPacket, tcpHdr head
 		conn.timestampsEnabled = false
 	}
 	e.initializeSession(conn, now, tcpHdr.WindowSize(), synOptions.MSS)
-	if conn.handshakeAttempts == 0 {
-		roundTrip := max((now-conn.handshakeStamp)/int64(time.Microsecond), 1)
-		e.ackUpdateRoundTrip(conn, 0, roundTrip, -1, roundTrip, &e.rateSample, 0, false, now)
-	}
 	e.establishConn(conn)
 	e.rearmTimer(conn)
 	e.sendAck(conn)

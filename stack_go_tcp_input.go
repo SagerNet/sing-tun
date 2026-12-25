@@ -18,30 +18,35 @@ import (
 // the other side of the device: Linux holds a lone segment's ACK for 40 ms, Darwin for 100 ms and
 // Windows for 200 ms, and Windows itself floors its own RTO at 300 ms.
 const (
-	goRTOFloorMicros      = 300000
-	goRTOInitialMicros    = 1000000
-	goRTOMaxMicros        = 60000000
-	goRTOGranularity      = int32(goWheelTick / int64(time.Microsecond))
-	goSynAckRetransmit    = 500 * time.Millisecond
-	goSynAckAttempts      = 5
-	goFinLinger           = 5 * time.Second
-	goAbortLinger         = time.Second
-	goRetransmitLimit     = 8
-	goProbeFloorMicros    = 50000
-	goProbeDelayedAck     = 200000
-	goProbeNoSampleMicros = 1000000
-	goProbeAttempts       = 1
-	goKeepaliveInterval   = 75 * time.Second
-	goKeepaliveCount      = 9
-	goFinWait2Timeout     = 60 * time.Second
-	goAckRampBytes        = 256 << 10
-	goDelayedAckInterval  = 25 * time.Millisecond
-	goDyingLeakTimeout    = 30 * time.Second
-	goMaxCongestionSize   = 4 << 20
-	goResetBurstLimit     = 32
-	goRecoveryBurst       = 64
-	goInitialWindow       = 10
-	goAckCoalesceBytes    = 256 << 10
+	goRTOFloorMicros       = 300000
+	goRTOInitialMicros     = 1000000
+	goRTOMaxMicros         = 60000000
+	goPeerDelayedAckMicros = 200000
+	goSynAckRetransmit     = 500 * time.Millisecond
+	goSynAckAttempts       = 5
+	goFinLinger            = 5 * time.Second
+	goAbortLinger          = time.Second
+	goRetransmitLimit      = 8
+	goProbeFloorMicros     = 50000
+	goKeepaliveInterval    = 75 * time.Second
+	goKeepaliveCount       = 9
+	goFinWait2Timeout      = 60 * time.Second
+	goAckRampBytes         = 256 << 10
+	goDelayedAckInterval   = 25 * time.Millisecond
+	goDyingLeakTimeout     = 30 * time.Second
+	goMaxCongestionSize    = 4 << 20
+	goResetBurstLimit      = 32
+	goRecoveryBurst        = 64
+	goInitialWindow        = 10
+	goAckCoalesceBytes     = 256 << 10
+)
+
+const (
+	goTransmitTimerNone uint8 = iota
+	goTransmitTimerRetransmit
+	goTransmitTimerReorder
+	goTransmitTimerProbe
+	goTransmitTimerPersist
 )
 
 func (p *forwardPacket) isPureTCPSyn() bool {
@@ -247,6 +252,7 @@ func (e *goEngine) handleDuplicateSyn(conn *GoConn) {
 			e.sendReset(conn)
 		}
 	case conn.phase == goPhaseEngaged:
+		conn.handshakeStamp = 0
 		err := goIgnoreDropped(conn.engine.platformIO.writePacket(conn.handshakeImage[:conn.handshakeLength], ForwardFrameMeta{}))
 		if err != nil {
 			e.stack.logger.Trace(E.Cause(err, "go: resend SYN-ACK"))
@@ -289,19 +295,24 @@ func (e *goEngine) inputTCP(conn *GoConn, parsed *forwardPacket) {
 		return
 	}
 	if len(payload) > 0 && flags&header.TCPFlagSyn == 0 {
+		if segOffset > int64(conn.receiveNext) && conn.oooRanges != nil && conn.oooRanges.unreported >= goMaxSackBlocksSent-1 {
+			e.sendAck(conn)
+		}
 		conn.recordDuplicate(segOffset, segOffset+int64(len(payload)))
 	}
 	var (
-		timestampValue  uint32
-		timestampEcho   uint32
-		timestampRecent uint32
-		hasTimestamp    bool
+		timestampValue uint32
+		timestampEcho  uint32
+		timestampAge   int32
+		hasTimestamp   bool
 	)
 	if conn.timestampsEnabled {
 		timestampValue, timestampEcho, hasTimestamp = goParseTimestampOption(tcpHdr[header.TCPMinimumSize:dataOffset])
-		timestampRecent = conn.tsRecent.Load()
+		if hasTimestamp {
+			timestampAge = int32(conn.tsRecent.Load() - timestampValue)
+		}
 	}
-	if hasTimestamp && int32(timestampValue-timestampRecent) < 0 {
+	if timestampAge > conn.timestampReplayWindow() {
 		e.markAck(conn, true)
 		return
 	}
@@ -309,7 +320,7 @@ func (e *goEngine) inputTCP(conn *GoConn, parsed *forwardPacket) {
 		e.markAck(conn, true)
 		return
 	}
-	if hasTimestamp && timestampValue != timestampRecent && segOffset <= int64(conn.lastAckSent) {
+	if timestampAge < 0 && segOffset <= int64(conn.lastAckSent) {
 		conn.tsRecent.Store(timestampValue)
 	}
 	if flags&header.TCPFlagSyn != 0 {
@@ -322,7 +333,7 @@ func (e *goEngine) inputTCP(conn *GoConn, parsed *forwardPacket) {
 	if flags&header.TCPFlagAck == 0 {
 		return
 	}
-	if !e.processAck(conn, tcpHdr, segOffset, len(payload), flags, timestampEcho, hasTimestamp) {
+	if !e.processAck(conn, tcpHdr, segOffset, len(payload), flags, timestampEcho, hasTimestamp, timestampAge > 0) {
 		return
 	}
 	if conn.dead {
@@ -412,6 +423,12 @@ func (c *GoConn) segmentAcceptable(segOffset int64, segmentLength int64) bool {
 }
 
 func (e *goEngine) establishConn(conn *GoConn) {
+	if conn.handshakeStamp != 0 {
+		now := e.coarseTime.Load()
+		roundTrip := max((now-conn.handshakeStamp)/int64(time.Microsecond), 1)
+		e.ackUpdateRoundTrip(conn, 0, roundTrip, -1, roundTrip, &e.rateSample, 0, false, now)
+	}
+	conn.countDelivered(1)
 	conn.state = goTCPEstablished
 	conn.handshakeDeadline = 0
 	conn.access.Lock()
@@ -424,6 +441,11 @@ func (e *goEngine) establishConn(conn *GoConn) {
 		conn.listener.deliver(conn)
 	}
 	e.wokeHandlerThisBurst = true
+}
+
+// timestampReplayWindow mirrors tcp_tsval_replay in net/ipv4/tcp_input.c.
+func (c *GoConn) timestampReplayWindow() int32 {
+	return int32(int64(c.retransmitTimeout) * 1200 / int64(time.Second/time.Microsecond))
 }
 
 func goParseTimestampOption(options []byte) (uint32, uint32, bool) {
@@ -550,7 +572,7 @@ func (c *GoConn) releaseIdleDescriptors() {
 
 func (c *GoConn) releaseDrainedSlabs() {
 	consumed := c.consumedTail.Load()
-	if consumed == c.receiveAvailable.Load() && (c.oooRanges == nil || c.oooRanges.count == 0) {
+	if consumed == c.receiveAvailable.Load() && (c.oooRanges == nil || len(c.oooRanges.ranges) == 0) {
 		c.receiveChain.releaseDrained(consumed)
 	}
 	buffered := c.bufferedTail.Load()
@@ -620,7 +642,7 @@ func (e *goEngine) deliverSegment(conn *GoConn, segOffset int64, payload []byte,
 			if conn.oooRanges == nil {
 				conn.oooRanges = new(goRangeSet)
 			}
-			conn.oooRanges.insert(uint64(finOffset), uint64(finOffset), true)
+			conn.oooRanges.insert(uint64(finOffset), uint64(finOffset), true, conn.receiveCapacity)
 		}
 		e.markAck(conn, true)
 		return
@@ -653,15 +675,9 @@ func (e *goEngine) deliverSegment(conn *GoConn, segOffset int64, payload []byte,
 	if conn.oooRanges == nil {
 		conn.oooRanges = new(goRangeSet)
 	}
-	if conn.oooRanges.bytes()+uint64(len(data)) > conn.receiveCapacity {
-		e.markAck(conn, true)
-		return
-	}
-	conn.receiveChain.reserve(uint64(start), len(data))
-	conn.receiveChain.writeAt(uint64(start), data)
-	if !conn.oooRanges.insert(uint64(start), uint64(end), fin && finOffset == end) {
-		e.markAck(conn, true)
-		return
+	if conn.oooRanges.insert(uint64(start), uint64(end), fin && finOffset == end, conn.receiveCapacity) {
+		conn.receiveChain.reserve(uint64(start), len(data))
+		conn.receiveChain.writeAt(uint64(start), data)
 	}
 	e.markAck(conn, true)
 }
@@ -708,8 +724,8 @@ func (e *goEngine) mergeOutOfOrder(conn *GoConn) {
 		return
 	}
 	for {
-		front, ok := conn.oooRanges.first()
-		if !ok || front.start > conn.receiveNext {
+		front, ok := conn.oooRanges.take(conn.receiveNext)
+		if !ok {
 			return
 		}
 		if front.end > conn.receiveNext {
@@ -727,10 +743,8 @@ func (e *goEngine) mergeOutOfOrder(conn *GoConn) {
 			}
 			conn.publishReceiveWindow()
 		}
-		fin := front.fin
-		conn.oooRanges.removeBelow(conn.receiveNext)
 		e.markAck(conn, true)
-		if fin {
+		if front.fin {
 			e.acceptFin(conn)
 			return
 		}
@@ -835,42 +849,44 @@ func (c *GoConn) refreshWindowUpdateAt() {
 }
 
 func (e *goEngine) measureReceiveRoundTrip(conn *GoConn) {
-	now := e.coarseTime.Load()
-	if conn.receiveRoundTripMark == 0 {
-		conn.receiveRoundTripMark = conn.receiveNext + conn.receiveCapacity
-		conn.receiveRoundTripStamp = now
-		return
-	}
 	if conn.receiveNext < conn.receiveRoundTripMark {
 		return
 	}
-	sample := max(int32(min((now-conn.receiveRoundTripStamp)/int64(time.Microsecond), goRTOMaxMicros)), 1)
-	if conn.receiveRoundTrip == 0 || sample < conn.receiveRoundTrip {
-		conn.receiveRoundTrip = sample
+	now := e.coarseTime.Load()
+	if conn.receiveRoundTripMark != 0 {
+		sample := max(int32(min((now-conn.receiveRoundTripStamp)/int64(time.Microsecond), goRTOMaxMicros)), 1)
+		if conn.receiveRoundTrip == 0 || sample < conn.receiveRoundTrip {
+			conn.receiveRoundTrip = sample
+		}
 	}
-	conn.receiveRoundTripMark = conn.receiveNext + conn.receiveCapacity
+	conn.receiveRoundTripMark = max(conn.receiveNext+conn.receiveCapacity, conn.advertisedEdge()+1)
 	conn.receiveRoundTripStamp = now
 }
 
 func (e *goEngine) moderateReceiveCapacity(conn *GoConn) {
-	if conn.receiveRoundTrip == 0 {
-		return
+	if conn.receiveSpaceCopied == 0 {
+		conn.receiveCapacity = min(e.stack.profile.receiveInitial, e.receiveCapacityLimit(conn))
+		conn.receiveSpaceCopied = min(goInitialWindow*uint64(conn.effectiveMSS.Load()), conn.receiveCapacity)
+	}
+	roundTrip := conn.roundTripMin.get()
+	if conn.receiveRoundTrip != 0 {
+		roundTrip = min(roundTrip, uint32(conn.receiveRoundTrip))
 	}
 	now := e.coarseTime.Load()
-	if now-conn.receiveSpaceStamp < int64(conn.receiveRoundTrip)*int64(time.Microsecond) {
+	if now-conn.receiveSpaceStamp < int64(roundTrip)*int64(time.Microsecond) {
 		return
 	}
 	consumed := conn.consumedTail.Load()
 	copied := consumed - conn.receiveSpaceConsumed
-	previous := conn.receiveSpaceCopied
 	conn.receiveSpaceConsumed = consumed
-	conn.receiveSpaceCopied = copied
 	conn.receiveSpaceStamp = now
-	capacity := min(max(2*max(copied, previous), conn.receiveCapacity), e.receiveCapacityLimit(conn))
-	if capacity == conn.receiveCapacity {
-		return
+	capacity := conn.receiveCapacity
+	if copied > conn.receiveSpaceCopied {
+		capacity = max(capacity, 2*copied+4*copied*(copied-conn.receiveSpaceCopied)/conn.receiveSpaceCopied)
+		conn.receiveSpaceCopied = copied
 	}
-	conn.receiveCapacity = capacity
+	conn.receiveCapacity = min(capacity, e.receiveCapacityLimit(conn))
+	conn.receiveSpaceCopied = min(conn.receiveSpaceCopied, conn.receiveCapacity/2)
 }
 
 func (e *goEngine) receiveCapacityLimit(conn *GoConn) uint64 {
@@ -929,7 +945,7 @@ func (e *goEngine) sendAck(conn *GoConn) bool {
 	conn.publishReceiveWindow()
 
 	segment := goSegment{offset: conn.sendNext(), flags: header.TCPFlagAck}
-	if conn.sackPermitted && (conn.dsackEnd != 0 || conn.oooRanges != nil && conn.oooRanges.count > 0) {
+	if conn.sackPermitted && (conn.dsackEnd != 0 || conn.oooRanges != nil && len(conn.oooRanges.ranges) > 0) {
 		count := 0
 		if conn.dsackEnd != 0 {
 			e.sackScratch[0] = goSackBlock{start: conn.dsackStart, end: conn.dsackEnd}
@@ -944,6 +960,9 @@ func (e *goEngine) sendAck(conn *GoConn) bool {
 		return false
 	}
 	conn.refreshWindowUpdateAt()
+	if conn.oooRanges != nil {
+		conn.oooRanges.unreported = 0
+	}
 	conn.dsackStart = 0
 	conn.dsackEnd = 0
 	conn.ackPending = 0
@@ -987,6 +1006,7 @@ func (e *goEngine) maybeSendFin(conn *GoConn) {
 		return
 	}
 	conn.finOffset = buffered
+	conn.finDescriptor.sentAt = conn.stamp(e.refreshCoarseTime())
 	conn.finSent = true
 	segment := goSegment{offset: conn.finOffset, flags: header.TCPFlagFin | header.TCPFlagAck}
 	e.writeConnControl(conn, &segment)
@@ -996,7 +1016,7 @@ func (e *goEngine) maybeSendFin(conn *GoConn) {
 	default:
 		conn.state = goTCPFinWait1
 	}
-	e.rearmRetransmit(conn)
+	e.handleRetransmitArm(conn)
 }
 
 func (e *goEngine) handleCloseRequest(conn *GoConn) {
@@ -1076,10 +1096,11 @@ func (e *goEngine) handleTransmitted(conn *GoConn) {
 }
 
 func (e *goEngine) handleRetransmitArm(conn *GoConn) {
-	if conn.dead || conn.retransmitDeadline != 0 {
+	if conn.dead || conn.transmitTimer != goTransmitTimerNone && conn.transmitTimer != goTransmitTimerProbe {
 		return
 	}
-	e.rearmRetransmit(conn)
+	e.drainDescriptors(conn)
+	e.armTransmitTimer(conn, conn.headRetransmitDeadline())
 }
 
 func (e *goEngine) handleDroppedFrames(conn *GoConn) {
@@ -1195,22 +1216,41 @@ func (c *GoConn) hasOutstanding() bool {
 	return c.sendUnacked.Load() < c.sentTail.Load() || (c.finSent && !c.finAcked)
 }
 
-func (e *goEngine) rearmRetransmit(conn *GoConn) {
-	if !conn.hasOutstanding() {
-		conn.retransmitDeadline = 0
-		if conn.persistNeeded() {
-			e.updatePersist(conn)
-		} else {
-			e.rearmTimer(conn)
-		}
+func (c *GoConn) headRetransmitDeadline() int64 {
+	sentAt := c.engine.coarseTime.Load()
+	if len(c.scoreboard.entries) > 0 {
+		sentAt = c.descriptorSentTime(&c.scoreboard.entries[0])
+	}
+	return sentAt + int64(c.retransmitTimeout)*int64(time.Microsecond)
+}
+
+func (e *goEngine) armTransmitTimer(conn *GoConn, retransmitDeadline int64) {
+	if !conn.hasOutstanding() || conn.persistNeeded() || !conn.mayProbe() {
+		e.rearmRetransmit(conn)
 		return
 	}
+	e.setTransmitTimer(conn, goTransmitTimerProbe, conn.probeDeadline(e.coarseTime.Load(), retransmitDeadline))
+}
+
+func (e *goEngine) rearmRetransmit(conn *GoConn) {
 	if conn.persistNeeded() {
 		e.updatePersist(conn)
 		return
 	}
-	conn.retransmitDeadline = e.coarseTime.Load() + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-	e.armProbe(conn)
+	if !conn.hasOutstanding() {
+		e.setTransmitTimer(conn, goTransmitTimerNone, 0)
+		return
+	}
+	deadline := e.coarseTime.Load() + int64(conn.retransmitTimeout)*int64(time.Microsecond)
+	if conn.transmitTimer == goTransmitTimerReorder || conn.transmitTimer == goTransmitTimerProbe {
+		deadline = conn.headRetransmitDeadline()
+	}
+	e.setTransmitTimer(conn, goTransmitTimerRetransmit, deadline)
+}
+
+func (e *goEngine) setTransmitTimer(conn *GoConn, timer uint8, deadline int64) {
+	conn.transmitTimer = timer
+	conn.transmitDeadline = deadline
 	e.rearmTimer(conn)
 }
 
@@ -1219,31 +1259,24 @@ func (c *GoConn) persistNeeded() bool {
 }
 
 func (e *goEngine) updatePersist(conn *GoConn) {
-	if conn.persistNeeded() {
-		conn.retransmitDeadline = 0
-		conn.probeDeadline = 0
-		if conn.persistDeadline == 0 {
-			conn.persistAttempts = 0
-			conn.persistDeadline = e.coarseTime.Load() + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-		}
-		e.rearmTimer(conn)
+	needed := conn.persistNeeded()
+	if needed == (conn.transmitTimer == goTransmitTimerPersist) {
 		return
 	}
-	if conn.persistDeadline != 0 {
-		conn.persistDeadline = 0
-		conn.persistAttempts = 0
-		if conn.hasOutstanding() {
-			e.retransmitFrom(conn, conn.sendUnacked.Load())
-			e.rearmRetransmit(conn)
-		} else {
-			e.rearmTimer(conn)
-		}
+	conn.persistAttempts = 0
+	if needed {
+		e.setTransmitTimer(conn, goTransmitTimerPersist, e.coarseTime.Load()+int64(conn.retransmitTimeout)*int64(time.Microsecond))
+		return
 	}
+	if conn.hasOutstanding() {
+		e.retransmitFrom(conn, conn.sendUnacked.Load())
+	}
+	e.rearmRetransmit(conn)
 }
 
 func (e *goEngine) rearmTimer(conn *GoConn) {
 	next := int64(0)
-	for _, deadline := range [9]int64{conn.retransmitDeadline, conn.probeDeadline, conn.persistDeadline, conn.lingerDeadline, conn.handshakeDeadline, conn.idleDeadline, conn.pacingDeadline, conn.reorderDeadline, conn.keepaliveDeadline} {
+	for _, deadline := range [6]int64{conn.transmitDeadline, conn.lingerDeadline, conn.handshakeDeadline, conn.idleDeadline, conn.pacingDeadline, conn.keepaliveDeadline} {
 		if deadline == 0 {
 			continue
 		}
@@ -1276,20 +1309,17 @@ func (e *goEngine) fireConnTimer(conn *GoConn, now int64) {
 		e.expireIdleRestart(conn, now)
 		return
 	}
-	if conn.reorderDeadline != 0 && conn.reorderDeadline <= now {
-		e.expireReorder(conn)
-		return
-	}
-	if conn.persistDeadline != 0 && conn.persistDeadline <= now {
-		e.expirePersist(conn, now)
-		return
-	}
-	if conn.probeDeadline != 0 && conn.probeDeadline <= now {
-		e.expireProbe(conn, now)
-		return
-	}
-	if conn.retransmitDeadline != 0 && conn.retransmitDeadline <= now {
-		e.expireRetransmit(conn, now)
+	if conn.transmitDeadline != 0 && conn.transmitDeadline <= now {
+		switch conn.transmitTimer {
+		case goTransmitTimerRetransmit:
+			e.expireRetransmit(conn)
+		case goTransmitTimerReorder:
+			e.expireReorder(conn)
+		case goTransmitTimerProbe:
+			e.expireProbe(conn, now)
+		case goTransmitTimerPersist:
+			e.expirePersist(conn, now)
+		}
 		return
 	}
 	if conn.keepaliveDeadline != 0 && conn.keepaliveDeadline <= now {
@@ -1314,23 +1344,21 @@ func (e *goEngine) expireHandshake(conn *GoConn, now int64) {
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: resend SYN-ACK"))
 	}
+	conn.handshakeStamp = 0
 	conn.handshakeDeadline = now + int64(goSynAckRetransmit)<<conn.handshakeAttempts
 	e.rearmTimer(conn)
 }
 
 func (e *goEngine) expirePersist(conn *GoConn, now int64) {
 	if !conn.persistNeeded() {
-		conn.persistDeadline = 0
-		conn.persistAttempts = 0
-		e.rearmTimer(conn)
+		e.updatePersist(conn)
 		return
 	}
 	segment := goSegment{offset: conn.sendUnacked.Load() - 1, flags: header.TCPFlagAck}
 	e.writeConnControl(conn, &segment)
 	conn.persistAttempts = min(conn.persistAttempts+1, 8)
 	backoff := min(int64(conn.retransmitTimeout)<<conn.persistAttempts, int64(goRTOMaxMicros))
-	conn.persistDeadline = now + backoff*int64(time.Microsecond)
-	e.rearmTimer(conn)
+	e.setTransmitTimer(conn, goTransmitTimerPersist, now+backoff*int64(time.Microsecond))
 }
 
 func (e *goEngine) retransmitFrom(conn *GoConn, offset uint64) {
@@ -1373,13 +1401,11 @@ func (e *goEngine) detachConn(conn *GoConn, err error, class uint8) {
 		}
 	}
 	close(conn.closeSignal)
-	conn.retransmitDeadline = 0
-	conn.probeDeadline = 0
-	conn.persistDeadline = 0
+	conn.transmitTimer = goTransmitTimerNone
+	conn.transmitDeadline = 0
 	conn.handshakeDeadline = 0
 	conn.idleDeadline = 0
 	conn.pacingDeadline = 0
-	conn.reorderDeadline = 0
 	conn.keepaliveDeadline = 0
 	conn.finPending = false
 	switch class {

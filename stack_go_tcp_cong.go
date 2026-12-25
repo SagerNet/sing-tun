@@ -51,7 +51,8 @@ const (
 	goAckMaybeDelayed
 	goAckDSACKProbe
 	goAckReneging
-	goAckKeepTimer
+	goAckSetTimer
+	goAckLostRetransmit
 )
 
 const (
@@ -556,14 +557,14 @@ func (e *goEngine) updatePacingRate(conn *GoConn) {
 	conn.pacingRate.Store(rate)
 }
 
-func (e *goEngine) validateWindow(conn *GoConn) {
+func (e *goEngine) validateWindow(conn *GoConn, priorUnacked uint64) {
 	limited := conn.windowLimitedSince.Swap(false)
 	peak := conn.peakFlight.Swap(0)
 	if peak == 0 && !limited {
 		return
 	}
 	peakPackets := uint32(peak)
-	if conn.sendUnacked.Load() >= conn.windowUsageSeq || limited || (!conn.windowLimited && peakPackets > conn.maxPacketsOut) {
+	if priorUnacked >= conn.windowUsageSeq || limited || (!conn.windowLimited && peakPackets > conn.maxPacketsOut) {
 		conn.windowLimited = limited
 		conn.maxPacketsOut = peakPackets
 		conn.windowUsageSeq = conn.sentTail.Load()

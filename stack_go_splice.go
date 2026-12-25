@@ -378,7 +378,7 @@ func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 	}
 	consumed := conn.consumedTail.Load()
 	conn.receiveChain.releaseBelow(consumed)
-	if consumed == conn.receiveAvailable.Load() && (conn.oooRanges == nil || conn.oooRanges.count == 0) {
+	if consumed == conn.receiveAvailable.Load() && (conn.oooRanges == nil || len(conn.oooRanges.ranges) == 0) {
 		conn.receiveChain.releaseDrained(consumed)
 	}
 	if conn.finReceived && !splice.uploadClosed && consumed == conn.receiveAvailable.Load() {
@@ -483,8 +483,8 @@ func (e *goEngine) spliceTransmit(conn *GoConn) bool {
 	}
 	_, result, armed := conn.transmitLoop(false, 0)
 	conn.transmitAccess.Unlock()
-	if conn.retransmitDeadline == 0 && (armed || conn.hasOutstanding()) {
-		e.rearmRetransmit(conn)
+	if armed || conn.transmitTimer == goTransmitTimerNone && conn.hasOutstanding() {
+		e.handleRetransmitArm(conn)
 	}
 	if conn.dead {
 		return false

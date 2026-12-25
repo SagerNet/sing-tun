@@ -62,6 +62,8 @@ func TestGoKernelWindowClamp(t *testing.T) {
 			config.handshake = func(conn *GoConn) error {
 				if scenario.loss {
 					traffic.setFilter(conn, kernelBidirectionalDataLoss())
+				} else {
+					conn.SetReadBuffer(64 << 10)
 				}
 				return conn.HandshakeSuccess()
 			}

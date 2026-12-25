@@ -96,7 +96,7 @@ func (e *goEngine) accountRemoved(conn *GoConn, flags uint16) {
 	}
 }
 
-func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, payloadLength int, flags header.TCPFlags, timestampEcho uint32, hasTimestamp bool) bool {
+func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, payloadLength int, flags header.TCPFlags, timestampEcho uint32, hasTimestamp bool, late bool) bool {
 	e.refreshCoarseTime()
 	e.drainDescriptors(conn)
 	ackOffset := conn.sendOffset(tcpHdr.AckNumber())
@@ -137,13 +137,13 @@ func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, 
 	}
 	if segmentAck < int64(priorUnacked) {
 		if rawCount > 0 {
-			e.processOldAckSack(conn, priorUnacked, segmentAck, rawCount)
+			e.processOldAckSack(conn, priorUnacked, segmentAck, uint64(limit), rawCount)
 		}
 		return true
 	}
 	windowRaw := tcpHdr.WindowSize()
 	newWindow := uint64(windowRaw) << conn.peerWindowShift
-	if segmentAck > int64(priorUnacked) || segOffset > conn.windowLeft1 || (segOffset == conn.windowLeft1 && (newWindow > conn.peerWindow || newWindow == 0)) {
+	if !late && (segmentAck > int64(priorUnacked) || segOffset > conn.windowLeft1 || (segOffset == conn.windowLeft1 && (newWindow > conn.peerWindow || newWindow == 0))) {
 		ackFlags |= goAckWindowUpdate
 		conn.windowLeft1 = segOffset
 		conn.windowLeft2 = segmentAck
@@ -152,7 +152,7 @@ func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, 
 		conn.lastPeerWindow = windowRaw
 	}
 	if ackOffset > int64(priorUnacked) {
-		ackFlags |= goAckUnackedAdvanced
+		ackFlags |= goAckUnackedAdvanced | goAckSetTimer
 		conn.retransmitAttempts = 0
 	}
 	priorFack := conn.highestSacked
@@ -168,7 +168,7 @@ func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, 
 			e.applyDuplicateSack(conn, raw[0], priorUnacked, &ackFlags)
 			raw = raw[1:]
 		}
-		sackCount := goSelectSackBlocks(raw, uint64(ackOffset), conn.sentTail.Load(), &e.sackScratch)
+		sackCount := goSelectSackBlocks(raw, uint64(ackOffset), uint64(limit), &e.sackScratch)
 		if sackCount > 0 {
 			e.applySackBlocks(conn, e.sackScratch[:sackCount], &ackFlags, sample, &sackState)
 		}
@@ -194,7 +194,7 @@ func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, 
 		sample.ackDelayed = ackFlags&goAckMaybeDelayed != 0
 		delivered := conn.delivered - priorDelivered
 		e.rateGenerate(conn, sample, delivered, conn.lost-priorLost, e.coarseTime.Load())
-		e.validateWindow(conn)
+		e.validateWindow(conn, priorUnacked)
 		e.congestionControl(conn, delivered, ackFlags, sample)
 		e.updateFrameLimit(conn)
 	}
@@ -206,18 +206,19 @@ func (e *goEngine) processAck(conn *GoConn, tcpHdr header.TCP, segOffset int64, 
 		if len(conn.scoreboard.entries) == 0 && conn.sendUnacked.Load() == conn.sentTail.Load() {
 			e.armIdleRestart(conn)
 		}
-		if ackFlags&goAckKeepTimer == 0 {
-			e.rearmRetransmit(conn)
-		}
+	}
+	e.updatePersist(conn)
+	if ackFlags&goAckSetTimer != 0 {
+		now := e.coarseTime.Load()
+		e.armTransmitTimer(conn, now+int64(conn.retransmitTimeout)*int64(time.Microsecond))
 	}
 	e.xmitRecovery(conn, rexmit)
-	e.updatePersist(conn)
 	conn.releaseIdleDescriptors()
 	conn.publishPermit(uint64(ackOffset))
 	return true
 }
 
-func (e *goEngine) processOldAckSack(conn *GoConn, priorUnacked uint64, ackOffset int64, rawCount int) {
+func (e *goEngine) processOldAckSack(conn *GoConn, priorUnacked uint64, ackOffset int64, limit uint64, rawCount int) {
 	var ackFlags goAckFlags
 	sample := goRateSample{roundTripMicros: -1, priorInFlight: conn.flight.inFlight()}
 	var sackState goSackState
@@ -226,7 +227,7 @@ func (e *goEngine) processOldAckSack(conn *GoConn, priorUnacked uint64, ackOffse
 		e.applyDuplicateSack(conn, raw[0], priorUnacked, &ackFlags)
 		raw = raw[1:]
 	}
-	sackCount := goSelectSackBlocks(raw, priorUnacked, conn.sentTail.Load(), &e.sackScratch)
+	sackCount := goSelectSackBlocks(raw, priorUnacked, limit, &e.sackScratch)
 	if sackCount > 0 {
 		e.applySackBlocks(conn, e.sackScratch[:sackCount], &ackFlags, &sample, &sackState)
 	}
@@ -251,6 +252,7 @@ func (e *goEngine) applyDuplicateSack(conn *GoConn, block goRawSackBlock, priorU
 		return
 	}
 	*flags |= goAckDSACK
+	conn.countDelivered(uint32(packets))
 	if end-start <= uint64(conn.effectiveMSS.Load()) && conn.probeHighSeq != 0 && conn.probeRetransmitted && end == conn.probeHighSeq {
 		*flags |= goAckDSACKProbe
 	}
@@ -335,6 +337,16 @@ func (e *goEngine) applySackBlocks(conn *GoConn, blocks []goSackBlock, flags *go
 			}
 		}
 		start = end
+	}
+	if conn.finSent && conn.finDescriptor.flags&goDescriptorSacked == 0 {
+		for _, block := range blocks {
+			if block.end > conn.finOffset {
+				e.rackAdvance(conn, &conn.finDescriptor, block.end)
+				conn.finDescriptor.flags |= goDescriptorSacked
+				*flags |= goAckDataSacked
+				break
+			}
+		}
 	}
 	if conn.congestionState != goCongestionLoss || conn.undoMarker != 0 {
 		e.checkSackReordering(conn, reorder)
@@ -432,7 +444,8 @@ func (e *goEngine) cleanRetransmitQueue(conn *GoConn, ackOffset uint64, priorFac
 		} else if reorder < priorFack {
 			e.checkSackReordering(conn, reorder)
 		}
-		conn.probeAttempts = 0
+	} else if sackState.sampled && len(conn.scoreboard.entries) > 0 && sackState.firstStamp-conn.scoreboard.entries[0].sentAt < 0 {
+		flags |= goAckSetTimer
 	}
 	if conn.congestion.packetsAcked != nil {
 		ackSample := &e.ackSample
@@ -474,7 +487,7 @@ func (e *goEngine) ackUpdateRoundTrip(conn *GoConn, flags goAckFlags, sequenceRo
 		conn.roundTripVariance += (difference - conn.roundTripVariance) / 4
 		conn.smoothedRoundTrip += (measured - conn.smoothedRoundTrip) / 8
 	}
-	deviation := max(4*conn.roundTripVariance, goRTOGranularity)
+	deviation := max(4*conn.roundTripVariance, goPeerDelayedAckMicros)
 	conn.retransmitTimeout = min(max(conn.smoothedRoundTrip+deviation, goRTOFloorMicros), goRTOMaxMicros)
 }
 
@@ -667,17 +680,12 @@ func (e *goEngine) rackMarkLost(conn *GoConn) bool {
 	if timeout == 0 {
 		return false
 	}
-	conn.reorderDeadline = e.coarseTime.Load() + (timeout+goRackTimeoutMinMicros)*int64(time.Microsecond)
-	e.rearmTimer(conn)
+	timeout = min(timeout+goRackTimeoutMinMicros, int64(conn.retransmitTimeout))
+	e.setTransmitTimer(conn, goTransmitTimerReorder, e.coarseTime.Load()+timeout*int64(time.Microsecond))
 	return true
 }
 
 func (e *goEngine) expireReorder(conn *GoConn) {
-	conn.reorderDeadline = 0
-	if !conn.hasOutstandingData() {
-		e.rearmTimer(conn)
-		return
-	}
 	e.drainDescriptors(conn)
 	e.summarizeFlight(conn)
 	priorInFlight := conn.flight.inFlight()
@@ -693,11 +701,7 @@ func (e *goEngine) expireReorder(conn *GoConn) {
 		e.xmitRetransmitQueue(conn)
 		conn.publishPermit(conn.sendUnacked.Load())
 	}
-	if conn.retransmitDeadline == 0 {
-		e.rearmRetransmit(conn)
-	} else {
-		e.rearmTimer(conn)
-	}
+	e.rearmRetransmit(conn)
 }
 
 func (e *goEngine) rackUpdateReorderWindow(conn *GoConn, sample *goRateSample) {
@@ -717,19 +721,25 @@ func (e *goEngine) rackUpdateReorderWindow(conn *GoConn, sample *goRateSample) {
 	}
 }
 
-func (e *goEngine) identifyPacketLoss(conn *GoConn, flags goAckFlags) {
+func (e *goEngine) identifyPacketLoss(conn *GoConn, flags *goAckFlags) {
 	entries := conn.scoreboard.entries
 	if len(entries) == 0 {
 		return
 	}
 	if !conn.sackPermitted {
-		if (conn.congestionState < goCongestionRecovery && conn.renoSacked >= conn.reordering) || (conn.congestionState == goCongestionRecovery && flags&goAckUnackedAdvanced != 0) {
+		if (conn.congestionState < goCongestionRecovery && conn.renoSacked >= conn.reordering) || (conn.congestionState == goCongestionRecovery && *flags&goAckUnackedAdvanced != 0) {
 			if entries[0].flags&goDescriptorLost == 0 {
 				e.markLost(conn, &entries[0])
 			}
 		}
 	} else {
-		e.rackMarkLost(conn)
+		priorRetransmitOut := conn.flight.retransmitOut
+		if e.rackMarkLost(conn) {
+			*flags &^= goAckSetTimer
+		}
+		if priorRetransmitOut > conn.flight.retransmitOut {
+			*flags |= goAckLostRetransmit
+		}
 	}
 }
 
@@ -784,9 +794,8 @@ func (e *goEngine) fastretransAlert(conn *GoConn, priorUnacked uint64, numDupack
 	}
 	if *flags&goAckReneging != 0 && *flags&goAckUnackedAdvanced != 0 {
 		delay := max(int64(conn.smoothedRoundTrip)/2, int64(10*time.Millisecond/time.Microsecond))
-		conn.retransmitDeadline = e.coarseTime.Load() + delay*int64(time.Microsecond)
-		e.rearmTimer(conn)
-		*flags |= goAckKeepTimer
+		e.setTransmitTimer(conn, goTransmitTimerRetransmit, e.coarseTime.Load()+delay*int64(time.Microsecond))
+		*flags &^= goAckSetTimer
 		return goRexmitNone
 	}
 	if conn.congestionState == goCongestionOpen {
@@ -821,7 +830,7 @@ func (e *goEngine) fastretransAlert(conn *GoConn, priorUnacked uint64, numDupack
 		if e.tryUndoDSACK(conn) {
 			e.tryToOpen(conn)
 		}
-		e.identifyPacketLoss(conn, *flags)
+		e.identifyPacketLoss(conn, flags)
 		if conn.congestionState != goCongestionRecovery {
 			if !e.timeToRecover(conn) {
 				return goRexmitNone
@@ -831,8 +840,8 @@ func (e *goEngine) fastretransAlert(conn *GoConn, priorUnacked uint64, numDupack
 		return goRexmitLost
 	case goCongestionLoss:
 		rexmit := e.processLoss(conn, flags, numDupack)
-		e.identifyPacketLoss(conn, *flags)
-		if conn.congestionState != goCongestionOpen {
+		e.identifyPacketLoss(conn, flags)
+		if conn.congestionState != goCongestionOpen && *flags&goAckLostRetransmit == 0 {
 			return rexmit
 		}
 	}
@@ -846,7 +855,7 @@ func (e *goEngine) fastretransAlert(conn *GoConn, priorUnacked uint64, numDupack
 	if conn.congestionState <= goCongestionDisorder {
 		e.tryUndoDSACK(conn)
 	}
-	e.identifyPacketLoss(conn, *flags)
+	e.identifyPacketLoss(conn, flags)
 	if !e.timeToRecover(conn) {
 		e.tryToOpen(conn)
 		return goRexmitNone
@@ -890,6 +899,9 @@ func (e *goEngine) xmitRetransmitQueue(conn *GoConn) {
 		if e.transmitRetransmit(conn, start, int(end-start), false) == 0 {
 			return
 		}
+		if index == 0 && conn.transmitTimer != goTransmitTimerReorder {
+			e.setTransmitTimer(conn, goTransmitTimerRetransmit, e.coarseTime.Load()+int64(conn.retransmitTimeout)*int64(time.Microsecond))
+		}
 		sent++
 		if sent == goRecoveryBurst {
 			return
@@ -912,8 +924,16 @@ func (e *goEngine) transmitRetransmit(conn *GoConn, offset uint64, length int, p
 		}
 	}
 	segment := goSegment{offset: offset, length: length, flags: header.TCPFlagAck | header.TCPFlagPsh}
+	withFin := conn.finSent && offset+uint64(length) == conn.finOffset && conn.finDescriptor.flags&goDescriptorSacked == 0
+	if withFin {
+		segment.flags |= header.TCPFlagFin
+	}
 	if !e.writeConnControl(conn, &segment) {
 		return 0
+	}
+	if withFin {
+		conn.finDescriptor.sentAt = conn.stamp(e.coarseTime.Load())
+		conn.finDescriptor.flags |= goDescriptorRetransmitted
 	}
 	conn.totalRetransmits++
 	conn.advancePacing(e.coarseTime.Load(), length, 0)
@@ -1055,51 +1075,43 @@ func (e *goEngine) expirePacing(conn *GoConn) {
 	conn.wakeTransmitter()
 }
 
-func (e *goEngine) armProbe(conn *GoConn) {
-	if conn.probeAttempts >= goProbeAttempts || !conn.hasOutstanding() || !conn.sackPermitted || (conn.congestionState != goCongestionOpen && conn.congestionState != goCongestionCWR) {
-		conn.probeDeadline = 0
-		return
+func (c *GoConn) mayProbe() bool {
+	return c.smoothedRoundTrip > 0 && c.sackPermitted && (c.congestionState == goCongestionOpen || c.congestionState == goCongestionCWR)
+}
+
+func (c *GoConn) probeDeadline(sentAt int64, retransmitDeadline int64) int64 {
+	packets := c.dataSegmentsOut.Load() - c.packetCreditBase.Load()
+	if c.finSent && !c.finAcked {
+		packets++
 	}
-	timeout := int32(goProbeNoSampleMicros)
-	if conn.smoothedRoundTrip > 0 {
-		timeout = max(2*conn.smoothedRoundTrip, goProbeFloorMicros)
+	timeout := 2 * int64(c.smoothedRoundTrip)
+	if packets == 1 {
+		timeout += goPeerDelayedAckMicros
+	} else {
+		timeout = max(timeout, goProbeFloorMicros)
 	}
-	if conn.sentTail.Load()-conn.sendUnacked.Load() <= 2*uint64(conn.effectiveMSS.Load()) {
-		timeout += goProbeDelayedAck
+	deadline := sentAt + timeout*int64(time.Microsecond)
+	if retransmitDeadline > sentAt {
+		deadline = min(deadline, retransmitDeadline)
 	}
-	if timeout >= conn.retransmitTimeout {
-		conn.probeDeadline = 0
-		return
-	}
-	conn.probeDeadline = e.coarseTime.Load() + int64(timeout)*int64(time.Microsecond)
+	return deadline
 }
 
 func (e *goEngine) expireProbe(conn *GoConn, now int64) {
-	conn.probeDeadline = 0
 	if !conn.hasOutstanding() {
-		e.rearmTimer(conn)
+		e.rearmRetransmit(conn)
 		return
 	}
 	e.drainDescriptors(conn)
-	if conn.probeHighSeq != 0 {
-		deadline := conn.retransmitDeadline
-		if len(conn.scoreboard.entries) > 0 {
-			elapsed := goStampMicros(conn.stamp(now) - conn.scoreboard.entries[0].sentAt)
-			deadline = now + max(int64(conn.retransmitTimeout)-elapsed, 1)*int64(time.Microsecond)
-		}
-		if deadline == 0 {
-			deadline = now + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-		}
-		conn.retransmitDeadline = deadline
-		e.rearmTimer(conn)
+	deadline := conn.probeDeadline(conn.lastSendStamp, conn.headRetransmitDeadline())
+	if deadline > now {
+		e.setTransmitTimer(conn, goTransmitTimerProbe, deadline)
 		return
 	}
-	if conn.flightHeadQueued() {
-		conn.retransmitDeadline = now + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-		e.rearmTimer(conn)
+	if conn.probeHighSeq != 0 || conn.flightHeadQueued() {
+		e.rearmRetransmit(conn)
 		return
 	}
-	conn.probeAttempts++
 	e.summarizeFlight(conn)
 	sent := conn.sentTail.Load()
 	committed := min(sent, conn.transmittedTail.Load())
@@ -1152,31 +1164,19 @@ func (e *goEngine) expireProbe(conn *GoConn, now int64) {
 			conn.probeHighSeq = conn.sendNext()
 		}
 	}
-	conn.retransmitDeadline = now + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-	e.armProbe(conn)
-	e.rearmTimer(conn)
+	if conn.probeHighSeq != 0 {
+		conn.transmitTimer = goTransmitTimerNone
+	}
+	e.rearmRetransmit(conn)
 }
 
-func (e *goEngine) expireRetransmit(conn *GoConn, now int64) {
-	if !conn.hasOutstanding() {
-		conn.retransmitDeadline = 0
-		e.rearmTimer(conn)
+func (e *goEngine) expireRetransmit(conn *GoConn) {
+	if !conn.hasOutstanding() || conn.persistNeeded() ||
+		conn.hasOutstandingData() && conn.sendUnacked.Load() >= conn.transmittedTail.Load() || conn.flightHeadQueued() {
+		e.rearmRetransmit(conn)
 		return
 	}
-	if conn.persistNeeded() {
-		e.updatePersist(conn)
-		return
-	}
-	conn.probeDeadline = 0
-	conn.probeAttempts = 0
-	conn.reorderDeadline = 0
-	if conn.hasOutstandingData() && conn.sendUnacked.Load() >= conn.transmittedTail.Load() || conn.flightHeadQueued() {
-		conn.retransmitDeadline = now + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-		e.rearmTimer(conn)
-		return
-	}
-	if conn.retransmitAttempts+1 >= goRetransmitLimit && conn.persistDeadline == 0 {
-		conn.retransmitDeadline = 0
+	if conn.retransmitAttempts+1 >= goRetransmitLimit {
 		e.sendReset(conn)
 		e.detachConn(conn, E.Cause(syscall.ETIMEDOUT, "go: retransmit limit"), goDeathImmediate)
 		return
@@ -1192,8 +1192,7 @@ func (e *goEngine) expireRetransmit(conn *GoConn, now int64) {
 		e.retransmitFrom(conn, unacked)
 	}
 	conn.retransmitTimeout = min(conn.retransmitTimeout*2, goRTOMaxMicros)
-	conn.retransmitDeadline = now + int64(conn.retransmitTimeout)*int64(time.Microsecond)
-	e.rearmTimer(conn)
+	e.rearmRetransmit(conn)
 	e.updateFrameLimit(conn)
 	conn.publishPermit(unacked)
 }

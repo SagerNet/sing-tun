@@ -98,18 +98,15 @@ type GoConn struct {
 	finWait2Since         int64
 	scoreboard            goScoreboard
 	timerNode             goWheelNode
-	retransmitDeadline    int64
-	probeDeadline         int64
-	persistDeadline       int64
+	transmitDeadline      int64
 	lingerDeadline        int64
 	handshakeDeadline     int64
 	handshakeStamp        int64
 	idleDeadline          int64
 	pacingDeadline        int64
-	reorderDeadline       int64
 	keepaliveDeadline     int64
+	transmitTimer         uint8
 	retransmitAttempts    uint8
-	probeAttempts         uint8
 	handshakeAttempts     uint8
 	persistAttempts       uint8
 	state                 uint8
@@ -185,6 +182,7 @@ type GoConn struct {
 	clientISN               uint32
 	sendISN                 uint32
 	finOffset               uint64
+	finDescriptor           goSentDescriptor
 	dyingSince              int64
 	ackNext                 *GoConn
 	blockedOn               *goBlockedWriters
