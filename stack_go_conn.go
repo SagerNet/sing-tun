@@ -442,7 +442,7 @@ func (c *GoConn) awaitHandshake(ctx context.Context, deadlineSignal <-chan struc
 func (c *GoConn) handshakeResult() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.err != nil {
+	if c.err != nil && !c.drainable {
 		return c.err
 	}
 	if c.dead && c.phase != goPhaseEstablished {
@@ -610,7 +610,7 @@ func (c *GoConn) readable() bool {
 func (c *GoConn) receiveResult() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.err != nil {
+	if c.err != nil && !(c.drainable && c.finReceived) {
 		return c.err
 	}
 	if c.userClosed {
@@ -725,6 +725,7 @@ func (c *GoConn) Close() error {
 	c.userClosed = true
 	c.writeShut = true
 	c.readShut = true
+	c.drainable = false
 	linger := c.linger
 	graceful := !c.dead && !c.abort && linger != 0 && c.phase == goPhaseEstablished && !c.spliced && c.splicePending == nil &&
 		c.receiveAvailable.Load() <= c.consumedTail.Load()

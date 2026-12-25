@@ -61,7 +61,7 @@ func (c *GoConn) Write(p []byte) (int, error) {
 		n, err = c.writeLocked(p)
 		c.exitWriter()
 	} else {
-		err = net.ErrClosed
+		err = c.closeError()
 	}
 	c.writeAccess.Unlock()
 	c.engine.reapAfterExit()
@@ -83,7 +83,7 @@ func (c *GoConn) WriteBuffer(buffer *buf.Buffer) error {
 		c.exitWriter()
 	} else {
 		buffer.Release()
-		err = net.ErrClosed
+		err = c.closeError()
 	}
 	c.writeAccess.Unlock()
 	c.engine.reapAfterExit()

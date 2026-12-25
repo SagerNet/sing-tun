@@ -365,6 +365,9 @@ func (e *goEngine) inputTombstone(conn *GoConn, parsed *forwardPacket) {
 
 func (e *goEngine) handleReset(conn *GoConn, segOffset int64) {
 	if segOffset == int64(conn.receiveNext) {
+		if conn.splice != nil {
+			e.spliceFlushUpload(conn)
+		}
 		e.detachConn(conn, errGoReset, goDeathImmediate)
 		return
 	}
@@ -646,6 +649,15 @@ func (e *goEngine) deliverSegment(conn *GoConn, segOffset int64, payload []byte,
 		}
 		e.markAck(conn, true)
 		return
+	}
+	if conn.discardReceive && (conn.state == goTCPFinWait2 || conn.peerWindow == 0) {
+		conn.access.Lock()
+		userClosed := conn.userClosed
+		conn.access.Unlock()
+		if userClosed {
+			e.abortConn(conn, net.ErrClosed)
+			return
+		}
 	}
 	data := payload[start-segOffset : end-segOffset]
 	if start == receiveNext {
@@ -1383,7 +1395,7 @@ func (e *goEngine) detachConn(conn *GoConn, err error, class uint8) {
 		conn.err = err
 	}
 	err = conn.err
-	conn.drainable = class == goDeathFinLinger && conn.receiveAvailable.Load() > conn.consumedTail.Load()
+	conn.drainable = class != goDeathAbortLinger && !conn.userClosed && (conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load())
 	conn.dead = true
 	established := conn.phase == goPhaseEstablished
 	conn.access.Unlock()
@@ -1483,8 +1495,12 @@ func (e *goEngine) reapDying() {
 
 func (c *GoConn) reclaim() bool {
 	c.access.Lock()
-	blocked := c.spliced || c.transmitterRunning || (c.drainable && !c.userClosed && c.receiveAvailable.Load() > c.consumedTail.Load())
+	draining := c.drainable && c.receiveAvailable.Load() > c.consumedTail.Load()
+	blocked := c.spliced || c.transmitterRunning || draining
 	c.access.Unlock()
+	if draining {
+		c.dyingSince = c.engine.coarseTime.Load()
+	}
 	if blocked || !c.readAccess.TryLock() {
 		return false
 	}
