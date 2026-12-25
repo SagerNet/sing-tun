@@ -1,7 +1,5 @@
-# wintun
+# Wintun 0.14.1
 
-DLL version: 0.14.1
-
-Builds with the `with_external_wintun` tag load `wintun.dll` from the executable
-directory instead of embedding it, verified against the digests in
-`dll_external_windows.go`; update them after replacing the DLL files.
+Distribute `wintun.dll` next to the executable and include `LICENSE.txt`.
+Use the directory named after `GOARCH`, except `x86` for `386`.
+Update the SHA-256 digests in `dll_windows.go` when replacing the DLLs.

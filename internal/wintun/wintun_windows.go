@@ -20,7 +20,6 @@ type (
 )
 
 var (
-	modwintun                         = newLazyDLL("wintun.dll")
 	procWintunCreateAdapter           = modwintun.NewProc("WintunCreateAdapter")
 	procWintunOpenAdapter             = modwintun.NewProc("WintunOpenAdapter")
 	procWintunCloseAdapter            = modwintun.NewProc("WintunCloseAdapter")
@@ -39,7 +38,7 @@ func closeAdapter(wintun *Adapter) {
 // deterministically. If it is set to nil, the GUID is chosen by the system at random,
 // and hence a new NLA entry is created for each new adapter.
 func CreateAdapter(name string, tunnelType string, requestedGUID *windows.GUID) (wintun *Adapter, err error) {
-	err = procWintunCloseAdapter.Find()
+	err = loadDLL()
 	if err != nil {
 		return
 	}
@@ -65,6 +64,10 @@ func CreateAdapter(name string, tunnelType string, requestedGUID *windows.GUID) 
 
 // OpenAdapter opens an existing Wintun adapter by name.
 func OpenAdapter(name string) (wintun *Adapter, err error) {
+	err = loadDLL()
+	if err != nil {
+		return
+	}
 	var name16 *uint16
 	name16, err = windows.UTF16PtrFromString(name)
 	if err != nil {
@@ -92,6 +95,10 @@ func (wintun *Adapter) Close() (err error) {
 
 // Uninstall removes the driver from the system if no drivers are currently in use.
 func Uninstall() (err error) {
+	err = loadDLL()
+	if err != nil {
+		return
+	}
 	r1, _, e1 := syscall.SyscallN(procWintunDeleteDriver.Addr())
 	if r1 == 0 {
 		err = e1
@@ -101,6 +108,10 @@ func Uninstall() (err error) {
 
 // RunningVersion returns the version of the running Wintun driver.
 func RunningVersion() (version uint32, err error) {
+	err = loadDLL()
+	if err != nil {
+		return
+	}
 	r0, _, e1 := syscall.SyscallN(procWintunGetRunningDriverVersion.Addr())
 	version = uint32(r0)
 	if version == 0 {

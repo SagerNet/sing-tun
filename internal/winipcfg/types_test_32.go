@@ -1,4 +1,4 @@
-//go:build windows && (386 || arm)
+//go:build windows && 386
 
 /* SPDX-License-Identifier: MIT
  *

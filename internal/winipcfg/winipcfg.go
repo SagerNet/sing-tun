@@ -181,7 +181,7 @@ func GetIPForwardTable2(family AddressFamily) ([]MibIPforwardRow2, error) {
 
 // The GUID is passed by value, not by reference, which means different
 // things on different calling conventions.  On amd64, this means it's
-// passed by reference anyway, while on arm, arm64, and 386, it's split
+// passed by reference anyway, while on arm64 and 386, it's split
 // into words.
 func SetInterfaceDnsSettings(guid windows.GUID, settings *DnsInterfaceSettings) error {
 	words := (*[4]uintptr)(unsafe.Pointer(&guid))
@@ -190,7 +190,7 @@ func SetInterfaceDnsSettings(guid windows.GUID, settings *DnsInterfaceSettings) 
 		return setInterfaceDnsSettingsByPtr(&guid, settings)
 	case "arm64":
 		return setInterfaceDnsSettingsByQwords(words[0], words[1], settings)
-	case "arm", "386":
+	case "386":
 		return setInterfaceDnsSettingsByDwords(words[0], words[1], words[2], words[3], settings)
 	default:
 		panic("unknown calling convention")
