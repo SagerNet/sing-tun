@@ -208,6 +208,7 @@ type GoConn struct {
 	deliveryState    atomic.Uint64
 	pacingRate       atomic.Uint64
 	pacingStamp      atomic.Int64
+	pacingLimited    atomic.Bool
 	queuedBytes      atomic.Int64
 	departedTail     atomic.Uint64
 	queueThrottled   atomic.Bool
@@ -235,14 +236,16 @@ type GoConn struct {
 	blockedFrame       [][]byte
 	blockedMeta        ForwardFrameMeta
 	blockedValid       bool
+	stallStamp         int64
 	_                  [64]byte
 
-	writeAccess   sync.Mutex
-	bufferedTail  atomic.Uint64
-	writerWaiting atomic.Int32
-	writeDeadline pipe.Deadline
-	writeSignal   goSignal
-	_             [64]byte
+	writeAccess      sync.Mutex
+	bufferedTail     atomic.Uint64
+	writerWaiting    atomic.Int32
+	writeBlockedTail atomic.Uint64
+	writeDeadline    pipe.Deadline
+	writeSignal      goSignal
+	_                [64]byte
 
 	readAccess      sync.Mutex
 	consumedTail    atomic.Uint64

@@ -881,6 +881,7 @@ func (e *goEngine) xmitRetransmitQueue(conn *GoConn) {
 		if conn.congestion.pacing {
 			stamp := conn.pacingStamp.Load()
 			if stamp > e.coarseTime.Load()+goWheelTick {
+				conn.pacingLimited.Store(true)
 				conn.pacingDeadline = stamp - goWheelTick
 				e.rearmTimer(conn)
 				return
@@ -915,7 +916,7 @@ func (e *goEngine) transmitRetransmit(conn *GoConn, offset uint64, length int, p
 		return 0
 	}
 	conn.totalRetransmits++
-	conn.advancePacing(e.coarseTime.Load(), length)
+	conn.advancePacing(e.coarseTime.Load(), length, 0)
 	end := offset + uint64(length)
 	marked := e.markRetransmitted(conn, offset, end, probe)
 	if !probe && marked > 0 {

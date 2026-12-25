@@ -97,6 +97,7 @@ func (c *GoConn) enterWriter() bool {
 		return false
 	}
 	c.writing = true
+	c.checkAppLimited()
 	return true
 }
 
@@ -106,13 +107,8 @@ func (c *GoConn) exitWriter() {
 	dead := c.dead
 	finRequested := c.finRequested
 	c.access.Unlock()
-	if !dead {
-		sent := c.sentTail.Load()
-		if c.bufferedTail.Load() > sent {
-			c.transmitPublished()
-		} else {
-			c.checkAppLimited(0, c.sendPermit.Load()&^goPermitWindowBit, sent)
-		}
+	if !dead && c.bufferedTail.Load() > c.sentTail.Load() {
+		c.transmitPublished()
 	}
 	if finRequested {
 		c.engine.postMessage(&c.closeMessage)
@@ -339,7 +335,8 @@ func (e *goEngine) retryBlockedOnEngine(conn *GoConn) {
 		return
 	}
 	if conn.congestion.pacing {
-		conn.advancePacing(e.coarseTime.Load(), segment.length)
+		now := e.coarseTime.Load()
+		conn.advancePacing(now, segment.length, conn.takeStall(now))
 	}
 	conn.blockedValid = false
 	conn.blockedFrame = nil
@@ -479,6 +476,7 @@ func (c *GoConn) writeReady(required int) bool {
 
 func (c *GoConn) parkWriter(required int) error {
 	c.writerWaiting.Store(int32(required))
+	c.writeBlockedTail.Store(c.bufferedTail.Load())
 	c.writeSignal.drain()
 	if c.writeReady(required) {
 		c.writerWaiting.Store(0)
@@ -558,11 +556,10 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 		mss := c.effectiveMSS.Load()
 		length := c.nextTransmitLength(mss)
 		if length == 0 {
+			c.pacingLimited.Store(false)
+			c.stallStamp = 0
 			sent := c.sentTail.Load()
-			pending := c.bufferedTail.Load() - sent
-			permit := c.sendPermit.Load()
-			c.checkAppLimited(pending, permit&^goPermitWindowBit, sent)
-			if pending > 0 && permit&goPermitWindowBit == 0 && sent == c.sendUnacked.Load() {
+			if c.bufferedTail.Load() > sent && c.sendPermit.Load()&goPermitWindowBit == 0 && sent == c.sendUnacked.Load() {
 				armed = true
 			}
 			break
@@ -572,12 +569,17 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 		if paced {
 			now = int64(time.Since(c.engine.epoch))
 			if stamp := c.pacingStamp.Load(); c.dataSegmentsOut.Load() >= goPacingUnpacedSegments && stamp > now+goWheelTick {
+				c.pacingLimited.Store(true)
+				c.stallStamp = 0
 				c.requestPacing(stamp - goWheelTick)
 				result = goTransmitPaced
 				break
 			}
 		}
 		if c.queueThrottle(length) {
+			if paced && c.stallStamp == 0 {
+				c.stallStamp = now
+			}
 			result = goTransmitThrottled
 			break
 		}
@@ -613,8 +615,12 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 			c.windowLimitedSince.Store(true)
 		}
 		err := c.transmitFrame(&segment)
-		if paced && err != errGoTransmitBlocked {
-			c.advancePacing(now, length)
+		if paced {
+			if err != errGoTransmitBlocked {
+				c.advancePacing(now, length, c.takeStall(now))
+			} else if c.stallStamp == 0 {
+				c.stallStamp = now
+			}
 		}
 		switch err {
 		case nil:
@@ -665,7 +671,8 @@ func (c *GoConn) retryBlocked() bool {
 			return false
 		}
 		if c.congestion.pacing {
-			c.advancePacing(int64(time.Since(c.engine.epoch)), c.blockedSegment.length)
+			now := int64(time.Since(c.engine.epoch))
+			c.advancePacing(now, c.blockedSegment.length, c.takeStall(now))
 		}
 		c.blockedValid = false
 		c.transmitted(end)
@@ -715,7 +722,16 @@ func (c *GoConn) frameLength(pending int, mss uint32, segmentOffload bool) int {
 	return min(pending, limit)
 }
 
-func (c *GoConn) advancePacing(now int64, length int) {
+func (c *GoConn) takeStall(now int64) int64 {
+	stamp := c.stallStamp
+	if stamp == 0 {
+		return 0
+	}
+	c.stallStamp = 0
+	return now - stamp
+}
+
+func (c *GoConn) advancePacing(now int64, length int, stalled int64) {
 	rate := c.pacingRate.Load()
 	if rate == 0 || c.dataSegmentsOut.Load() < goPacingUnpacedSegments {
 		c.pacingStamp.Store(now)
@@ -723,10 +739,14 @@ func (c *GoConn) advancePacing(now int64, length int) {
 	}
 	for {
 		prior := c.pacingStamp.Load()
-		stamp := max(prior, now)
+		stamp := prior
 		lengthNanos := int64(uint64(length) * uint64(time.Second) / rate)
-		credit := stamp - prior
-		lengthNanos -= min(lengthNanos/2, credit)
+		if !c.pacingLimited.Load() {
+			stamp = max(prior, now)
+			lengthNanos -= min(lengthNanos/2, stamp-prior)
+		} else if stalled > 0 {
+			stamp = max(prior, min(prior+stalled, now))
+		}
 		if c.pacingStamp.CompareAndSwap(prior, stamp+lengthNanos) {
 			return
 		}

@@ -410,12 +410,14 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 	// Empty speculative reads must not keep the partial tail slab while the
 	// socket is waiting. Unacknowledged and out-of-order data remain retained.
 	defer conn.releaseDrainedSlabs()
+	conn.checkAppLimited()
 	splice := conn.splice
 	capacity := conn.loadTransmitCapacity()
 	for !splice.downloadClosed {
 		budget := conn.writeBudget(0, capacity)
 		if budget <= 0 {
 			splice.readStalled = true
+			conn.writeBlockedTail.Store(conn.bufferedTail.Load())
 			e.spliceUpdateInterest(conn)
 			return
 		}

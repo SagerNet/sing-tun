@@ -565,6 +565,7 @@ func (c *GoConn) wakeTransmitter() {
 		return
 	}
 	if c.nextTransmitLength(c.effectiveMSS.Load()) == 0 {
+		c.pacingLimited.Store(false)
 		return
 	}
 	if c.engine.engineTransmits {

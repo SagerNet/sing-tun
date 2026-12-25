@@ -109,15 +109,12 @@ func (c *GoConn) publishDelivery() {
 	}
 }
 
-func (c *GoConn) checkAppLimited(pending uint64, permit uint64, sent uint64) {
+func (c *GoConn) checkAppLimited() {
 	segments := c.dataSegmentsOut.Load()
-	if pending >= uint64(c.effectiveMSS.Load()) || permit <= sent || int32(c.sendPacketPermit.Load()-segments) <= 0 || c.writerWaiting.Load() != 0 {
-		return
-	}
-	c.access.Lock()
-	writing := c.writing
-	c.access.Unlock()
-	if writing {
+	sent := c.sentTail.Load()
+	if c.bufferedTail.Load()-sent >= uint64(c.effectiveMSS.Load()) ||
+		c.sendPermit.Load()&^goPermitWindowBit <= sent || int32(c.sendPacketPermit.Load()-segments) <= 0 ||
+		c.sendUnacked.Load() < c.writeBlockedTail.Load() {
 		return
 	}
 	inFlight := segments - c.packetCreditBase.Load()
