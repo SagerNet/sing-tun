@@ -6,58 +6,58 @@
 package wintun
 
 import (
-	"fmt"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
-	"sync/atomic"
-	"unsafe"
+
+	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/sys/windows"
 )
 
-func (d *lazyDLL) NewProc(name string) *lazyProc {
-	return &lazyProc{dll: d, Name: name}
+const dllVersion = "0.14.1"
+
+var dllSHA256 = map[string]string{
+	"386":   "d694fa46ab4cfebcb2632d094c7aa97278eef2f8052438621766d863ae98a931",
+	"amd64": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+	"arm64": "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
 }
 
-type lazyProc struct {
-	Name string
-	mu   sync.Mutex
-	dll  *lazyDLL
-	addr uintptr
-}
+var (
+	dllAccess sync.Mutex
+	modwintun = &windows.LazyDLL{System: true}
+)
 
-func (p *lazyProc) Find() error {
-	if atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&p.addr))) != nil {
+func loadDLL() error {
+	dllAccess.Lock()
+	defer dllAccess.Unlock()
+	if modwintun.Name != "" {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.addr != 0 {
-		return nil
-	}
-
-	err := p.dll.Load()
+	executablePath, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("error loading DLL: %s, MODULE: %s, error: %w", p.dll.Name, p.Name, err)
+		return E.Cause(err, "wintun: locate executable")
 	}
-	addr, err := p.nameToAddr()
+	dllPath := filepath.Join(filepath.Dir(executablePath), "wintun.dll")
+	content, err := os.ReadFile(dllPath)
 	if err != nil {
-		return fmt.Errorf("error getting %s address: %w", p.Name, err)
+		if os.IsNotExist(err) {
+			return E.Cause(err, "wintun: place wintun.dll next to ", executablePath)
+		}
+		return E.Cause(err, "wintun: read DLL")
 	}
-
-	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&p.addr)), unsafe.Pointer(addr))
+	digest := sha256.Sum256(content)
+	if hex.EncodeToString(digest[:]) != dllSHA256[runtime.GOARCH] {
+		return E.New("wintun: ", dllPath, " does not match the Wintun ", dllVersion, " digest for ", runtime.GOARCH)
+	}
+	modwintun.Name = dllPath
+	err = modwintun.Load()
+	if err != nil {
+		modwintun.Name = ""
+		return E.Cause(err, "wintun: load ", dllPath)
+	}
 	return nil
-}
-
-func (p *lazyProc) Addr() uintptr {
-	err := p.Find()
-	if err != nil {
-		panic(err)
-	}
-	return p.addr
-}
-
-func (p *lazyProc) Load() error {
-	return p.dll.Load()
-}
-
-func newLazyDLL(name string) *lazyDLL {
-	return &lazyDLL{Name: name}
 }
