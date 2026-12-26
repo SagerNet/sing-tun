@@ -239,7 +239,15 @@ func (c *Conn) ReadIP(buffer *buf.Buffer) error {
 }
 
 func (c *Conn) ReadICMP(buffer *buf.Buffer) error {
-	n, _, _, err := c.readMsg(buffer.FreeBytes(), nil)
+	var (
+		n   int
+		err error
+	)
+	if c.destination.Is6() && c.ipConn != nil {
+		n, _, err = c.ipConn.ReadFromIP(buffer.FreeBytes())
+	} else {
+		n, _, _, err = c.readMsg(buffer.FreeBytes(), nil)
+	}
 	if err != nil {
 		return err
 	}
