@@ -79,9 +79,10 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	}
 	ctMarkMask := inputMark | outputMark
 	tunFlowMark := ctMarkMask
-	if tunFlowMark == inputMark {
+	switch tunFlowMark {
+	case inputMark:
 		tunFlowMark = ctMarkMask &^ outputMark
-	} else if tunFlowMark == outputMark {
+	case outputMark:
 		tunFlowMark = ctMarkMask &^ inputMark
 	}
 	r := &autoRedirect{

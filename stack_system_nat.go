@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"maps"
 	"net/netip"
 	"sync"
 	"time"
@@ -89,13 +90,9 @@ func (n *TCPNat) checkTimeout() {
 	}
 	if n.peakSize > mapShrinkThreshold && len(n.portMap) <= n.peakSize/mapShrinkRatio {
 		addrMap := make(map[tcpNatKey]uint16, len(n.addrMap))
-		for key, port := range n.addrMap {
-			addrMap[key] = port
-		}
+		maps.Copy(addrMap, n.addrMap)
 		portMap := make(map[uint16]*TCPSession, len(n.portMap))
-		for port, session := range n.portMap {
-			portMap[port] = session
-		}
+		maps.Copy(portMap, n.portMap)
 		n.addrMap = addrMap
 		n.portMap = portMap
 		n.peakSize = len(portMap)

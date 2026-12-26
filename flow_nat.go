@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"maps"
 	"net/netip"
 	"runtime"
 	"sync"
@@ -80,9 +81,7 @@ func (n *portNAT) delete(key flowKey) {
 	delete(shard.flows, key)
 	if shard.peak > mapShrinkThreshold && len(shard.flows) <= shard.peak/mapShrinkRatio {
 		flows := make(map[flowKey]*forwardFlow, len(shard.flows))
-		for remainingKey, remainingFlow := range shard.flows {
-			flows[remainingKey] = remainingFlow
-		}
+		maps.Copy(flows, shard.flows)
 		shard.flows = flows
 		shard.peak = len(flows)
 	}
