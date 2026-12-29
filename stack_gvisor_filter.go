@@ -23,6 +23,20 @@ type LinkEndpointFilter struct {
 	Inet6LoopbackAddress []netip.Addr
 }
 
+func (w *LinkEndpointFilter) GSOMaxSize() uint32 {
+	if gso, ok := w.LinkEndpoint.(stack.GSOEndpoint); ok {
+		return gso.GSOMaxSize()
+	}
+	return 0
+}
+
+func (w *LinkEndpointFilter) SupportedGSO() stack.SupportedGSO {
+	if gso, ok := w.LinkEndpoint.(stack.GSOEndpoint); ok {
+		return gso.SupportedGSO()
+	}
+	return stack.GSONotSupported
+}
+
 func (w *LinkEndpointFilter) Attach(dispatcher stack.NetworkDispatcher) {
 	if dispatcher == nil {
 		w.LinkEndpoint.Attach(nil)

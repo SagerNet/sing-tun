@@ -90,7 +90,11 @@ func (t *NativeTun) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) 
 		if err != nil {
 			return nil, stack.NICOptions{}, err
 		}
-		return &linuxTUNEndpoint{LinkEndpoint: ep, tun: t}, stack.NICOptions{}, nil
+		return &linuxTUNEndpoint{
+			LinkEndpoint: ep,
+			GSOEndpoint:  ep.(stack.GSOEndpoint),
+			tun:          t,
+		}, stack.NICOptions{}, nil
 	} else {
 		ep, err := fdbased.New(&fdbased.Options{
 			FDs:                  []int{t.tunFd},
@@ -109,6 +113,7 @@ func (t *NativeTun) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) 
 // fdbased discards the virtio header on receive, including the checksum and segment size.
 type linuxTUNEndpoint struct {
 	stack.LinkEndpoint
+	stack.GSOEndpoint
 	tun        *NativeTun
 	access     sync.RWMutex
 	dispatcher stack.NetworkDispatcher
