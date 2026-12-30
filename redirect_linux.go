@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"net/netip"
@@ -107,9 +108,26 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 	return r, nil
 }
 
+// Go -buildmode=c-shared on Android leaves runtime.envs empty (golang/go#59843).
+func androidSearchPATH() string {
+	if envPath := os.Getenv("PATH"); envPath != "" {
+		return envPath
+	}
+	environData, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return ""
+	}
+	for entry := range bytes.SplitSeq(environData, []byte{0}) {
+		if value, found := bytes.CutPrefix(entry, []byte("PATH=")); found {
+			return string(value)
+		}
+	}
+	return ""
+}
+
 func findAndroidSuPath() (string, error) {
 	searchPaths := common.Uniq(common.FilterNotDefault(append(
-		strings.Split(os.Getenv("PATH"), ":"),
+		strings.Split(androidSearchPATH(), ":"),
 		"/system/bin",
 		"/system/xbin",
 		"/product/bin",
