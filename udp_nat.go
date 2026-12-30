@@ -709,7 +709,11 @@ func (c *udpNatConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	_, err = buffer.ReadOnceFrom(packet.buffer)
+	if packet.buffer.Len() > buffer.FreeLen() {
+		err = io.ErrShortBuffer
+	} else {
+		_, err = buffer.Write(packet.buffer.Bytes())
+	}
 	packet.buffer.Release()
 	return packet.destination, err
 }
