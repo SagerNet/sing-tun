@@ -417,6 +417,7 @@ func (r *autoRedirect) iptablesAddPreMatchRules(builder *iptablesBuilder, hook i
 		builder.add("-i", "lo", "-j", "RETURN")
 		builder.add("-i", options.Name, "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "CONNMARK", "--set-xmark", tunFlowConnMark)
 		r.iptablesAddOwnIngressReturn(builder)
+		builder.add("-p", "tcp", "-m", "conntrack", "--ctdir", "REPLY", "-m", "connmark", "--mark", tunFlowConnMark, "-j", "MARK", "--set-xmark", inputPacketMark)
 	}
 	builder.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
 	if builder.family.tproxy {
