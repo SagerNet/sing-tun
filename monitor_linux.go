@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"runtime"
@@ -127,11 +128,15 @@ func isNetworkUpdate(buffer []byte) bool {
 		if message.Header.Type != unix.RTM_NEWROUTE && message.Header.Type != unix.RTM_DELROUTE {
 			return true
 		}
-		if nl.DeserializeRtMsg(message.Data).Dst_len == 0 {
-			return true
-		}
+		routeMessage := nl.DeserializeRtMsg(message.Data)
 		attributes, err := syscall.ParseNetlinkRouteAttr(&message)
 		if err != nil {
+			return true
+		}
+		if table := routeMessageTable(routeMessage, attributes); table != 0 && table != unix.RT_TABLE_MAIN {
+			return false
+		}
+		if routeMessage.Dst_len == 0 {
 			return true
 		}
 		var hasInterface, hasNextHop bool
@@ -145,6 +150,20 @@ func isNetworkUpdate(buffer []byte) bool {
 		}
 		return hasInterface && !hasNextHop
 	})
+}
+
+func routeMessageTable(routeMessage *nl.RtMsg, attributes []syscall.NetlinkRouteAttr) int {
+	table := int(routeMessage.Table)
+	for _, attribute := range attributes {
+		if attribute.Attr.Type == unix.RTA_TABLE && len(attribute.Value) >= 4 {
+			table = int(binary.NativeEndian.Uint32(attribute.Value[:4]))
+			break
+		}
+	}
+	if table == unix.RT_TABLE_UNSPEC {
+		return 0
+	}
+	return table
 }
 
 func (m *networkUpdateMonitor) loopUpdate(minDuration time.Duration) {
