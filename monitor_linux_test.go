@@ -1,19 +1,39 @@
 package tun
 
 import (
+	"encoding/binary"
 	"net"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sagernet/netlink"
+	"github.com/sagernet/netlink/nl"
 	"github.com/sagernet/sing/common/logger"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestIsNetworkUpdateMainTableOnly(t *testing.T) {
+	require.True(t, isNetworkUpdate(buildNetlinkMessage(unix.RTM_NEWLINK, nil)))
+	require.True(t, isNetworkUpdate(buildRouteNetlinkMessage(unix.RT_TABLE_MAIN, 0, nil)))
+	require.False(t, isNetworkUpdate(buildRouteNetlinkMessage(200, 0, nil)))
+	require.False(t, isNetworkUpdate(buildRouteNetlinkMessage(unix.RT_TABLE_UNSPEC, 0, []syscall.NetlinkRouteAttr{{
+		Attr:  syscall.RtAttr{Type: unix.RTA_TABLE},
+		Value: binary.NativeEndian.AppendUint32(nil, 21000),
+	}})))
+	require.False(t, isNetworkUpdate(buildRouteNetlinkMessage(unix.RT_TABLE_MAIN, 24, []syscall.NetlinkRouteAttr{
+		{Attr: syscall.RtAttr{Type: unix.RTA_OIF}, Value: binary.NativeEndian.AppendUint32(nil, 2)},
+		{Attr: syscall.RtAttr{Type: unix.RTA_GATEWAY}, Value: []byte{192, 0, 2, 1}},
+	})))
+	require.True(t, isNetworkUpdate(buildRouteNetlinkMessage(unix.RT_TABLE_MAIN, 24, []syscall.NetlinkRouteAttr{
+		{Attr: syscall.RtAttr{Type: unix.RTA_OIF}, Value: binary.NativeEndian.AppendUint32(nil, 2)},
+	})))
+}
 
 func TestNetworkUpdateMonitorReceiveOverrun(t *testing.T) {
 	if os.Getuid() != 0 {
@@ -86,6 +106,33 @@ drain:
 	case <-time.After(3 * time.Second):
 		t.Fatal("no update after link change")
 	}
+}
+
+func buildRouteNetlinkMessage(table uint8, dstLen uint8, attributes []syscall.NetlinkRouteAttr) []byte {
+	routeMessage := nl.NewRtMsg()
+	routeMessage.Family = unix.AF_INET
+	routeMessage.Table = table
+	routeMessage.Dst_len = dstLen
+	routeMessage.Type = unix.RTN_UNICAST
+	payload := routeMessage.Serialize()
+	for _, attribute := range attributes {
+		payload = append(payload, serializeNetlinkRouteAttr(attribute)...)
+	}
+	return buildNetlinkMessage(unix.RTM_NEWROUTE, payload)
+}
+
+func buildNetlinkMessage(messageType uint16, payload []byte) []byte {
+	length := unix.NLMSG_HDRLEN + len(payload)
+	aligned := (length + unix.NLMSG_ALIGNTO - 1) & ^(unix.NLMSG_ALIGNTO - 1)
+	buffer := make([]byte, aligned)
+	binary.NativeEndian.PutUint32(buffer[0:4], uint32(length))
+	binary.NativeEndian.PutUint16(buffer[4:6], messageType)
+	copy(buffer[unix.NLMSG_HDRLEN:], payload)
+	return buffer
+}
+
+func serializeNetlinkRouteAttr(attribute syscall.NetlinkRouteAttr) []byte {
+	return nl.NewRtAttr(int(attribute.Attr.Type), attribute.Value).Serialize()
 }
 
 func netlinkSocketDrops(t *testing.T, inode uint64) int {
